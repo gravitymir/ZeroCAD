@@ -17204,7 +17204,7 @@ function geomRun(fn, pos, extra = {}){
     guides.forEach((gd, i) => { g.set([gd.a.x, gd.a.y, gd.a.z, gd.b.x, gd.b.y, gd.b.z], i * 6); });
     const an = new Float64Array(anchors.length * 3);
     anchors.forEach((a, i) => { an.set([a.pos.x, a.pos.y, a.pos.z], i * 3); });
-    const msg = {id, fn, pos: pos.slice(), guides: g, anchors: an, op: extra.op, round: extra.round, engine: GEOM_BOOL_ENGINE};
+    const msg = {id, fn, pos: pos.slice(), guides: g, anchors: an, op: extra.op, round: extra.round, engine: GEOM_BOOL_ENGINE, rust: GEOM_RUST};
     const tr = [msg.pos.buffer, g.buffer, an.buffer];
     if(extra.job) msg.job = extra.job; // фаска: инструменты и порядки (bevelRound)
     if(extra.tris){
@@ -19040,7 +19040,18 @@ async function setBoolEngine(name){
   return name;
 }
 setBoolEngine('manifold').catch(err => console.warn('Manifold did not load, booleans use meshBoolean:', err && err.message || err));
-window.zc = {run: zcRun, tools: zcToolList, boolEngine: setBoolEngine}; // и для консоли разработчика
+// Ядро на Rust (zc_core.wasm) для перенесённых функций — и на странице, и
+// в потоке (переключатель едет с задачей). Сверка из консоли: zc.rust(false)
+// включает прежний JS
+async function setRustCore(on){
+  if(on) await geomCoreLoad();
+  GEOM_RUST = !!on;
+  return GEOM_RUST;
+}
+// по умолчанию включено: бит в бит то же, что JS, а Т-стыки втрое-вчетверо
+// быстрее (README, «Этап 2»). Не загрузилось (файл без сервера) — JS
+setRustCore(true).catch(err => console.warn('zc_core.wasm did not load, healing runs in JS:', err && err.message || err));
+window.zc = {run: zcRun, tools: zcToolList, boolEngine: setBoolEngine, rust: setRustCore}; // и для консоли разработчика
 let zcBadgeT = 0;
 function zcAgentBadge(name){
   let b = document.getElementById('zcAgent');

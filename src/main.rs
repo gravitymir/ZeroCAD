@@ -10,6 +10,8 @@
 //!   GET /vendor/three.min.js -> three.js r128 (локально: расширениям CDN нельзя)
 //!   GET /vendor/manifold.js, /vendor/manifold.wasm -> Manifold 3.5.4 (Apache-2.0):
 //!                               второй движок булевых, грузится по требованию
+//!   GET /zc_core.wasm        -> ядро геометрии на Rust (крейт core/, WebAssembly):
+//!                               ремонт сетки и врезка линий, за переключателем GEOM_RUST
 //!   GET /api/wheel.stl?...   -> бинарный STL с параметрами из query
 //!   POST /mcp                -> MCP для AI-агента (agent.rs); команды исполняет
 //!                               открытая вкладка: GET /agent/events (SSE),
@@ -40,6 +42,9 @@ pub const TOOLS_JS: &str = include_str!("../web/tools.js");
 const THREE_JS: &str = include_str!("../web/vendor/three.min.js");
 const MANIFOLD_JS: &str = include_str!("../web/vendor/manifold.js");
 const MANIFOLD_WASM: &[u8] = include_bytes!("../web/vendor/manifold.wasm");
+// собирается из core/: cargo build --release --target wasm32-unknown-unknown
+// (core/build-wasm.sh кладёт результат сюда)
+const ZC_CORE_WASM: &[u8] = include_bytes!("../web/zc_core.wasm");
 pub const BUILD: &str = env!("ZEROCAD_BUILD");
 static PORT: std::sync::OnceLock<u16> = std::sync::OnceLock::new();
 
@@ -260,6 +265,7 @@ fn handle(stream: TcpStream) {
             MANIFOLD_JS.as_bytes(),
         ),
         "/vendor/manifold.wasm" => respond(&mut stream, "200 OK", "application/wasm", &[], MANIFOLD_WASM),
+        "/zc_core.wasm" => respond(&mut stream, "200 OK", "application/wasm", &[], ZC_CORE_WASM),
         "/vendor/three.min.js" => respond(
             &mut stream,
             "200 OK",

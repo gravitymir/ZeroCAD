@@ -12,7 +12,23 @@ const QP = 1000;
 const kf = v => Math.round(v*QP);
 const keyOf = (x,y,z) => kf(x)+','+kf(y)+','+kf(z);
 
+// режим врезки для ядра на Rust: false/true/'outline'/'segment' -> 0..3
+const chordMode = w => w === 'segment' ? 3 : (w === 'outline' ? 2 : (w ? 1 : 0));
+// Пачка врезок подряд — как цикл splitMeshByChord по отрезкам. С ядром на
+// Rust — один вызов: сетка не гоняется туда-обратно и не пересобирается на
+// каждой хорде (контур текста — сотни хорд)
+function splitMeshByChords(segs, wholeLine){
+  if(!segs.length) return;
+  if(!geomRustOn()){ for(const [A, B] of segs) splitMeshByChord(A, B, wholeLine); return; }
+  const X = geomCore.exports, m = chordMode(wholeLine);
+  const sp = X.zc_seg(segs.length * 7);
+  const S = new Float64Array(X.memory.buffer, sp, segs.length * 7);
+  segs.forEach(([A, B], i) => S.set([A.x, A.y, A.z, B.x, B.y, B.z, m], i * 7));
+  const out = geomCoreRun('zc_split_chords', mesh.geometry.attributes.position.array);
+  if(out) setMeshFromArray(out);
+}
 function splitMeshByChord(A, B, wholeLine){
+  if(geomRustOn()) return splitMeshByChords([[A, B]], wholeLine); // то же на Rust (core/), бит в бит
   // wholeLine === 'segment' — точный рез строго по отрезку (сегменты круга):
   // без продления за концы и без допусков против осколков
   // точные пороги — только сегментам круга; тексту и прямоугольнику точный
@@ -622,6 +638,11 @@ function tidySlivers(maxLen = 0.05){
 }
 function cleanupMesh(){
   const pos = mesh.geometry.attributes.position.array;
+  if(geomRustOn()){ // то же на Rust (core/), бит в бит
+    const out = geomCoreRun('zc_cleanup_mesh', pos);
+    if(out) setMeshFromArray(out);
+    return;
+  }
   const nT = pos.length/9;
   const drop = new Uint8Array(nT);
   const byKeys = new Map();
@@ -716,7 +737,7 @@ function healCoplanarOverlaps(){
       }
     }
     // предохранитель по времени: сотни врезок — уже не «заживление»
-    if(segs.length <= 400) for(const s of segs) splitMeshByChord(s[0], s[1]);
+    if(segs.length <= 400) splitMeshByChords(segs);
   }
   { // фаза 2: аннигиляция накрытых треугольников
     const pos = mesh.geometry.attributes.position.array;
@@ -761,6 +782,21 @@ function healCoplanarOverlaps(){
     }
   }
 }
+// Чистка и Т-стыки по кругу, пока длина сетки не перестанет меняться (не
+// больше maxIter проходов). С ядром на Rust весь цикл — один вызов: сетка не
+// копируется туда и обратно на каждом проходе
+function healTJLoop(maxIter){
+  if(geomRustOn()){
+    const out = geomCoreRun('zc_heal_tj_loop', mesh.geometry.attributes.position.array, maxIter);
+    if(out) setMeshFromArray(out);
+    return;
+  }
+  for(let i=0;i<maxIter;i++){
+    const len0 = mesh.geometry.attributes.position.array.length;
+    cleanupMesh(); healTJunctions();
+    if(mesh.geometry.attributes.position.array.length === len0) break;
+  }
+}
 // Т-стыки после подрезки: цельное ребро с одной стороны против двух кусков
 // с другой. Делим ребро по чужой вершине, пока сетка не сойдётся.
 // За вызов — не больше 16 делений, порядок тот же, что у прежнего перебора:
@@ -775,6 +811,11 @@ function healCoplanarOverlaps(){
 // вершины не добавляются. Геометрия собирается один раз в конце
 function healTJunctions(){
   const pos = mesh.geometry.attributes.position.array;
+  if(geomRustOn()){ // то же на Rust (core/), бит в бит
+    const out = geomCoreRun('zc_heal_t_junctions', pos);
+    if(out) setMeshFromArray(out);
+    return;
+  }
   const nT0 = pos.length / 9;
   // треугольники — смещения в буфере: исходные на своих местах, новые в хвосте
   const buf = new Float32Array(pos.length + 16 * 18);
@@ -1776,11 +1817,7 @@ function healAll(){
   // Т-стыки: healTJunctions чинит ≤16 за вызов. Потолок 40 проходов (640
   // стыков) не хватал на вырез сразу нескольких областей (шесть сегментов
   // обода — 108 дыр оставалось); цикл и так выходит, когда сетка сошлась
-  for(let i=0;i<250;i++){
-    const len0 = mesh.geometry.attributes.position.array.length;
-    cleanupMesh(); healTJunctions();
-    if(mesh.geometry.attributes.position.array.length === len0) break;
-  }
+  healTJLoop(250);
   healCracks();
   removeInvertedShells();
 }
@@ -1793,11 +1830,7 @@ function healCracks(){
   // 0.1) и досшивка. Только при трещинах: сварка «на всякий случай» ломала
   // здоровый вырез (у хорды 20–60° появлялись дыры)
   if(openEdgeCount() > 0 && weldOpenVertices(0.012)){
-    for(let i=0;i<250;i++){
-      const len0 = mesh.geometry.attributes.position.array.length;
-      cleanupMesh(); healTJunctions();
-      if(mesh.geometry.attributes.position.array.length === len0) break;
-    }
+    healTJLoop(250);
   }
   if(dropFlapSlivers()) cleanupMesh();
   // соседние щели влияют друг на друга (закрыли одну — другая сменила
@@ -2040,6 +2073,35 @@ function solidBoolMesh(pos, tris, op, round){
 // во всём ядре), вырожденные (две вершины в одной) выбрасываются. Тело не
 // замкнуто или Manifold отказал — null, и считает meshBoolean
 let GEOM_BOOL_ENGINE = 'exact';  // 'exact' — meshBoolean, 'manifold' — Manifold
+// Ядро на Rust (крейт core/, собран в WebAssembly — zc_core.wasm): те же
+// функции, что здесь, бит в бит: healTJunctions, cleanupMesh и их общий
+// цикл healTJLoop. GEOM_RUST
+// включает его там, где оно загружено (geomCoreLoad); не загрузилось — JS
+let GEOM_RUST = false, geomCore = null, geomCoreLoading = null;
+function geomCoreLoad(){
+  if(geomCore) return Promise.resolve(geomCore);
+  if(!geomCoreLoading)
+    geomCoreLoading = fetch('zc_core.wasm')
+      .then(r => { if(!r.ok) throw new Error('zc_core.wasm: HTTP ' + r.status); return r.arrayBuffer(); })
+      .then(b => WebAssembly.instantiate(b))
+      .then(w => { geomCore = w.instance; return geomCore; })
+      .catch(err => { geomCoreLoading = null; throw err; });
+  return geomCoreLoading;
+}
+// ядро включено и загружено (в тестах без браузера GEOM_RUST нет — JS)
+function geomRustOn(){
+  return typeof GEOM_RUST !== 'undefined' && GEOM_RUST && !!geomCore;
+}
+// вызов функции ядра над сеткой: вход — в буфер ядра, ответ — копией
+// (память ядра может вырасти при следующем вызове); null — сетка та же
+function geomCoreRun(fn, pos, arg){
+  const X = geomCore.exports;
+  const p = X.zc_in(pos.length);
+  new Float32Array(X.memory.buffer, p, pos.length).set(pos);
+  const n = arg === undefined ? X[fn]() : X[fn](arg);
+  if(!n) return null;
+  return new Float32Array(X.memory.buffer, X.zc_out(), n).slice();
+}
 let geomLastEngine = '';         // чем посчитана последняя булева solidBoolMesh
 let manifoldLib = null, manifoldLoading = null;
 function manifoldLoad(){
@@ -2152,11 +2214,7 @@ function bevelRoundCore(base, tools, corners, orders){
       const bad = pos => ({open: openEdgeCount(), nm: nonManifoldEdgeCount(), vol: meshVolumeOf(pos)});
       const b0 = bad(pre);
       if(collapseCollinearVertices()){
-        for(let i=0;i<40;i++){
-          const len0 = mesh.geometry.attributes.position.array.length;
-          cleanupMesh(); healTJunctions();
-          if(mesh.geometry.attributes.position.array.length === len0) break;
-        }
+        healTJLoop(40);
         removeInvertedShells();
         const b1 = bad(mesh.geometry.attributes.position.array);
         if(b1.open > b0.open || b1.nm > b0.nm || Math.abs(b1.vol - b0.vol) > Math.max(0.05, Math.abs(b0.vol) * 1e-5))
@@ -2184,7 +2242,7 @@ function bevelRoundCore(base, tools, corners, orders){
 // что у гравировки, плюс чистка щепок
 function textCarveCore(segs){
   // wholeLine 'outline': режет всех, кого сегмент задел, с узким прилипанием
-  for(const [A, B] of segs) splitMeshByChord(A, B, 'outline');
+  splitMeshByChords(segs, 'outline');
   const repair = () => {
     for(let i = 0; i < 80; i++){
       const len0 = mesh.geometry.attributes.position.array.length;
@@ -2214,7 +2272,7 @@ function textCarveCore(segs){
       return false;
     };
     const miss = segs.filter(([A, B]) => !has(A) || !has(B));
-    for(const [A, B] of miss) splitMeshByChord(A, B, 'outline');
+    splitMeshByChords(miss, 'outline');
     return miss.length > 0;
   };
   // дырка в 3–4 точки в плоскости грани (повторный рез иногда теряет один

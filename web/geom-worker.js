@@ -11,6 +11,8 @@
 // anchors: Float64Array [x,y,z…], engine: 'exact' | 'manifold', …аргументы}.
 // Фаска (fn 'bevelRound'): job = {tools, corners: [{f: Float64Array, union}],
 // orders: [[номера инструментов]…]} — bevelRoundCore из geom.js.
+// rust: true — функции, перенесённые на Rust (zc_core.wasm), считает ядро
+// на Rust (GEOM_RUST в geom.js).
 // Ответ: {id, arr, ret, engine} или {id, error}
 importScripts('vendor/three.min.js', 'geom.js');
 
@@ -32,6 +34,10 @@ async function geomTask(m){
     GEOM_BOOL_ENGINE = m.engine === 'manifold' ? 'manifold' : 'exact';
     if(GEOM_BOOL_ENGINE === 'manifold'){
       try{ await manifoldLoad(); }catch(err){ console.warn('Manifold did not load:', err && err.message || err); }
+    }
+    GEOM_RUST = !!m.rust;
+    if(GEOM_RUST){
+      try{ await geomCoreLoad(); }catch(err){ console.warn('zc_core.wasm did not load:', err && err.message || err); }
     }
     setMeshFromArray(m.pos);
     guides = [];
