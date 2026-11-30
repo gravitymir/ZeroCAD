@@ -57,7 +57,7 @@ fn js_min(a: f64, b: f64) -> f64 {
     if a.is_nan() || b.is_nan() { f64::NAN } else if a < b { a } else { b }
 }
 /// Math.hypot(a, b) из V8 — как js_hypot3
-fn js_hypot2(a: f64, b: f64) -> f64 {
+pub fn js_hypot2(a: f64, b: f64) -> f64 {
     let (a, b) = (a.abs(), b.abs());
     let max = a.max(b);
     if max == f64::INFINITY {
@@ -431,7 +431,7 @@ fn rot_start(k: &[K; 3]) -> usize {
     }
     m
 }
-fn kstr(k: &K) -> Vec<u8> {
+pub(crate) fn kstr(k: &K) -> Vec<u8> {
     // как String(n) в JS для целых; без format! — он тянет в wasm лишние 30 КБ
     let mut out = Vec::with_capacity(36);
     for (i, n) in [k.0, k.1, k.2].into_iter().enumerate() {

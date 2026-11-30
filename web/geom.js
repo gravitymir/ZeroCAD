@@ -331,7 +331,7 @@ function guideLock(){
   const al = typeof anchors !== 'undefined' && anchors ? anchors : [];
   for(const g of gl){ put(ends, ck(g.a.x, g.a.y, g.a.z), g.a); put(ends, ck(g.b.x, g.b.y, g.b.z), g.b); }
   for(const a of al) put(ends, ck(a.pos.x, a.pos.y, a.pos.z), a.pos);
-  if(!ends.size) return {canMove: () => true};
+  if(!ends.size) return {canMove: () => true, endDist: () => Infinity, hasEnds: false};
   // отрезки — в корзины по габариту (короткие рёбра у линий, длинные линии редки)
   const SC = 2, sk = (x, y, z) => Math.floor(x / SC) + ',' + Math.floor(y / SC) + ',' + Math.floor(z / SC);
   for(const g of gl){
@@ -341,15 +341,18 @@ function guideLock(){
     for(let x=lo[0];x<=hi[0];x++) for(let y=lo[1];y<=hi[1];y++) for(let z=lo[2];z<=hi[2];z++) put(segs, x+','+y+','+z, g);
   }
   const TOL = 2e-3;
-  const isEnd = p => {
+  // расстояние до ближайшего конца линии (точки-якоря), если оно < TOL; иначе Infinity
+  const endDist = p => {
     const x0 = Math.floor((p[0]-TOL)/C), x1 = Math.floor((p[0]+TOL)/C), y0 = Math.floor((p[1]-TOL)/C), y1 = Math.floor((p[1]+TOL)/C),
       z0 = Math.floor((p[2]-TOL)/C), z1 = Math.floor((p[2]+TOL)/C);
+    let best = Infinity;
     for(let x=x0;x<=x1;x++) for(let y=y0;y<=y1;y++) for(let z=z0;z<=z1;z++){
       const l = ends.get(x+','+y+','+z);
-      if(l && l.some(Q => Math.hypot(Q.x-p[0], Q.y-p[1], Q.z-p[2]) < TOL)) return true;
+      if(l) for(const Q of l){ const d = Math.hypot(Q.x-p[0], Q.y-p[1], Q.z-p[2]); if(d < TOL && d < best) best = d; }
     }
-    return false;
+    return best;
   };
+  const isEnd = p => endDist(p) < TOL;
   const dSeg = (g, p) => {
     const dx = g.b.x-g.a.x, dy = g.b.y-g.a.y, dz = g.b.z-g.a.z, L2 = dx*dx + dy*dy + dz*dz;
     const t = L2 > 1e-18 ? Math.max(0, Math.min(1, ((p[0]-g.a.x)*dx + (p[1]-g.a.y)*dy + (p[2]-g.a.z)*dz) / L2)) : 0;
@@ -360,7 +363,7 @@ function guideLock(){
     const l = segs.get(sk(p[0], p[1], p[2]));
     if(l) for(const g of l) if(dSeg(g, p) < TOL && dSeg(g, q) >= TOL) return false;
     return true;
-  }};
+  }, endDist, hasEnds: true};
 }
 function collapseShortEdges(pos, maxLen = 0.05, maxPasses = 6, maxDV = 0.02){
   const K = (x, y, z) => keyOf(x, y, z);
@@ -556,7 +559,14 @@ function flipNeedles(pos, hMax = 0.01, maxPasses = 12){
 // короче шага ключа вершин (0.001 мм) — концы просто свариваются, а
 // выродившиеся и задвоившиеся треугольники выпадают. Союз-поиск: микрорёбра
 // могут идти цепочкой
-function weldTinyEdges(pos, maxLen = 0.01){
+// lock (guideLock): конец линии не уходит — к нему переезжает соседняя точка.
+// Замок выбирает только направление, ребро сваривается всегда (иначе
+// микрорёбра давали рёбра на три грани). Заперты обе (кучка точек в 0.002 мм
+// от одного угла — текст 8 мм) — остаётся та, что ближе к концу линии, при
+// равенстве — b. Без замка — корень a к b.
+// Угол засечки «I» (16 мм на плитке) сваривался с точкой хорды на стволе в
+// 0.007 мм и уезжал с линии. Бит в бит с ядром (weld_tiny_edges_locked)
+function weldTinyEdges(pos, maxLen = 0.01, lock = null){
   const nT = pos.length / 9, keyAt = new Array(nT * 3), P = new Map();
   for(let t = 0; t < nT; t++) for(let j = 0; j < 3; j++){
     const o = t*9 + j*3, k = keyOf(pos[o], pos[o+1], pos[o+2]);
@@ -573,7 +583,16 @@ function weldTinyEdges(pos, maxLen = 0.01){
     const pa = P.get(a), pb = P.get(b);
     if(Math.hypot(pa[0]-pb[0], pa[1]-pb[1], pa[2]-pb[2]) > maxLen) continue;
     const ra = find(a), rb = find(b);
-    if(ra !== rb){ par.set(ra, rb); welds++; }
+    if(ra !== rb){
+      let keepA = false;
+      if(lock){
+        const pa = P.get(ra), pb = P.get(rb), ma = lock.canMove(pa, pb), mb = lock.canMove(pb, pa);
+        keepA = !ma && !mb ? lock.endDist(pa) < lock.endDist(pb) : !ma && mb;
+      }
+      if(keepA) par.set(rb, ra);
+      else par.set(ra, rb);
+      welds++;
+    }
   }
   if(!welds) return pos;
   const out = [];
@@ -586,6 +605,7 @@ function weldTinyEdges(pos, maxLen = 0.01){
 }
 function tidySlivers(maxLen = 0.05){
   const before = mesh.geometry.attributes.position.array;
+  if(geomRustOn()) return tidySliversRust(before, maxLen); // то же на Rust (core/), бит в бит
   const keep = before.slice(), nBefore = before.length;
   // отправная точка: сетка могла прийти уже с дефектами (врезка контура
   // текста оставляет их сотнями). Требовать после чистки идеала нельзя —
@@ -599,11 +619,28 @@ function tidySlivers(maxLen = 0.05){
   // дальше 0.01 мм (меньше шага ключа), и на большой грани это законно даёт
   // заметные в мм³ доли. Требуем только, чтобы сетка осталась замкнутой
   let base = before;
-  const welded = weldTinyEdges(before);
+  // Сначала с замком линий (углы букв не уходят с линий); стало хуже —
+  // прежняя сварка без замка (текст 8 мм на плитке: с замком сетка выходила
+  // хуже, и чистка откатывалась целиком); хуже и она — как было. Бит в бит с ядром
+  // Т-стыки после сварки с замком: точка, подтянутая к углу буквы, делит
+  // длинную сторону с одной стороны, а с другой треугольник выпал — сторона
+  // целая (16 мм: 12 открытых рёбер). Залечиваем — и только потом судим
+  const lock = guideLock();
+  const welded = weldTinyEdges(before, 0.01, lock);
   if(welded !== before){
     setMeshFromArray(welded);
     cleanupMesh();
-    if(worse()) setMeshFromArray(keep);
+    if(lock.hasEnds) for(let i = 0; i < 20; i++){
+      const n = mesh.geometry.attributes.position.array.length, a0 = mesh.geometry.attributes.position.array;
+      healTJunctions();
+      if(mesh.geometry.attributes.position.array !== a0) cleanupMesh();
+      if(mesh.geometry.attributes.position.array.length === n) break;
+    }
+    if(worse()){
+      setMeshFromArray(weldTinyEdges(keep));
+      cleanupMesh();
+      if(worse()) setMeshFromArray(keep);
+    }
     base = mesh.geometry.attributes.position.array;
   }
   // 2) схлопывание коротких рёбер и переворот щепок — эти правки объём
@@ -633,6 +670,161 @@ function tidySlivers(maxLen = 0.05){
     }
     lastGood = now.slice();
   }
+  // 3) загибы: сварка подтягивает точки к углам букв, и длинная щепка рядом
+  // переворачивается (текст 15 мм на плитке — 15 загибов). Ремонт плоский —
+  // объём тот же; берём, только если загибов меньше и сетка не хуже
+  {
+    const cur = mesh.geometry.attributes.position.array, f0 = foldedEdgeCount(cur);
+    if(f0 > 0){
+      const u = unfoldFlat(cur, 4, lock);
+      if(u !== cur){
+        setMeshFromArray(u);
+        cleanupMesh();
+        const m = mesh.geometry.attributes.position.array;
+        if(worse() || foldedEdgeCount(m) >= f0 || Math.abs(meshVolumeOf(m) - v0) > tol) setMeshFromArray(cur);
+      }
+    }
+  }
+  const pos = mesh.geometry.attributes.position.array;
+  return pos.length === nBefore ? 0 : Math.max(1, (nBefore - pos.length) / 9);
+}
+// Плоская щепка t = (a, b, v), перевёрнутая на соседа u = (b, a, w) через
+// своё длинное ребро (вершина v легла внутрь u — так бывает, когда сварка
+// подтягивает точку к углу буквы): пара t + u заменяется на (v, a, w) и
+// (v, w, b). Не берёт пара (вершина ушла дальше соседа) — вершина
+// перевёрнутой щепки с плоской звездой едет в соседнюю вершину (ближние
+// первыми, с замком линий), если после этого вся звезда смотрит как надо.
+// Контур тот же — форма грани и объём не меняются. Нечего чинить — тот же
+// массив. Бит в бит с ядром (unfold_flat)
+function unfoldFlat(pos, maxPasses = 4, lock = guideLock()){
+  let cur = pos;
+  for(let pass = 0; pass < maxPasses; pass++){
+    const nT = cur.length / 9, id = new Map(), P = [], T = new Array(nT);
+    for(let t = 0; t < nT; t++){
+      T[t] = [0, 1, 2].map(j => {
+        const o = t*9 + j*3, k = keyOf(cur[o], cur[o+1], cur[o+2]);
+        let i = id.get(k);
+        if(i === undefined){ i = P.length; id.set(k, i); P.push([cur[o], cur[o+1], cur[o+2]]); }
+        return i;
+      });
+    }
+    const E = new Map();                       // направленное ребро -> треугольник (последний)
+    T.forEach((k, t) => { for(let j = 0; j < 3; j++) E.set(k[j] * 4294967296 + k[(j+1)%3], t); });
+    const eGet = (a, b) => E.get(a * 4294967296 + b);
+    const sub = (a, b) => [a[0]-b[0], a[1]-b[1], a[2]-b[2]];
+    const len = a => Math.sqrt(a[0]*a[0] + a[1]*a[1] + a[2]*a[2]);
+    const dot = (a, b) => a[0]*b[0] + a[1]*b[1] + a[2]*b[2];
+    const unit = (a, b, c) => {
+      const pa = P[a], u = sub(P[b], pa), v = sub(P[c], pa);
+      const n = [u[1]*v[2] - u[2]*v[1], u[2]*v[0] - u[0]*v[2], u[0]*v[1] - u[1]*v[0]];
+      const l = len(n);
+      return l > 1e-12 ? [n[0]/l, n[1]/l, n[2]/l] : null;
+    };
+    const degen = k => k[0] === k[1] || k[1] === k[2] || k[0] === k[2];
+    const gone = new Uint8Array(nT), busy = new Uint8Array(P.length), add = [];
+    // 1) пара: перевёрнутая щепка + сосед через длинное ребро
+    for(let t = 0; t < nT; t++){
+      if(gone[t]) continue;
+      const k = T[t];
+      if(degen(k)) continue;
+      let j0 = 0, l0 = -1;
+      for(let j = 0; j < 3; j++){ const l = len(sub(P[k[j]], P[k[(j+1)%3]])); if(l > l0){ l0 = l; j0 = j; } }
+      const a = k[j0], b = k[(j0+1)%3], v = k[(j0+2)%3];
+      const u = eGet(b, a);
+      if(u === undefined || u === t || gone[u]) continue;
+      const ku = T[u], w = ku.find(x => x !== a && x !== b);
+      if(w === undefined) continue;
+      if(w === v || busy[a] || busy[b] || busy[v] || busy[w]) continue;
+      const nt = unit(k[0], k[1], k[2]), nu = unit(ku[0], ku[1], ku[2]);
+      if(!nt || !nu) continue;
+      if(dot(nt, nu) >= -0.98) continue; // не загиб
+      const ok = n => n !== null && dot(n, nu) > 0.98;
+      if(!ok(unit(v, a, w)) || !ok(unit(v, w, b))) continue;
+      gone[t] = 1; gone[u] = 1;
+      for(const x of [a, b, v, w]) busy[x] = 1;
+      add.push([v, a, w], [v, w, b]);
+    }
+    // 2) вершина перевёрнутой щепки едет в соседнюю
+    const star = P.map(() => []);
+    for(let t = 0; t < nT; t++) for(const x of T[t]) star[x].push(t);
+    const moved = [];
+    for(let t = 0; t < nT; t++){
+      if(gone[t]) continue;
+      const k = T[t];
+      if(degen(k)) continue;
+      const n0 = unit(k[0], k[1], k[2]);
+      if(!n0) continue;
+      let folds = 0;
+      for(let j = 0; j < 3; j++){
+        const u = eGet(k[(j+1)%3], k[j]);
+        if(u !== undefined){
+          const ku = T[u], nu = unit(ku[0], ku[1], ku[2]);
+          if(nu && dot(n0, nu) < -0.98) folds++;
+        }
+      }
+      if(folds < 2) continue;
+      const rf = [-n0[0], -n0[1], -n0[2]];
+      vLoop: for(const v of k){
+        const sv = star[v];
+        if(sv.some(s => gone[s] || T[s].some(x => busy[x]))) continue;
+        if(!sv.every(s => { const ks = T[s], n = unit(ks[0], ks[1], ks[2]); return n !== null && Math.abs(dot(n, rf)) > 0.98; })) continue;
+        const qs = [];
+        for(const s of sv) for(const x of T[s]) if(x !== v && !qs.includes(x)) qs.push(x);
+        const pv = P[v];
+        qs.sort((x, y) => { const dx = len(sub(P[x], pv)), dy = len(sub(P[y], pv)); return dx < dy ? -1 : dx > dy ? 1 : 0; });
+        for(const q of qs){
+          if(!lock.canMove(pv, P[q])) continue;
+          const good = sv.every(s => {
+            const ks = T[s];
+            if(ks.includes(q)) return true; // выпадет
+            const r = ks.map(x => x === v ? q : x), n = unit(r[0], r[1], r[2]);
+            return n !== null && dot(n, rf) > 0.98;
+          });
+          if(!good) continue;
+          for(const s of sv) for(const x of T[s]) busy[x] = 1;
+          moved.push([v, q]);
+          break vLoop;
+        }
+      }
+    }
+    if(!add.length && !moved.length) break;
+    const to = P.map((_, i) => i);
+    for(const [v, q] of moved) to[v] = q;
+    const out = [];
+    for(let t = 0; t < nT; t++){
+      if(gone[t]) continue;
+      const r = T[t].map(x => to[x]);
+      if(degen(r)) continue;
+      for(const kk of r) out.push(P[kk][0], P[kk][1], P[kk][2]);
+    }
+    for(const k of add) for(const kk of k) out.push(P[kk][0], P[kk][1], P[kk][2]);
+    cur = new Float32Array(out);
+  }
+  return cur;
+}
+// tidySlivers на Rust: линии и точки проекта (их держит guideLock) едут в
+// ядро вместе с сеткой — [число линий, число точек, линии по 6, точки по 3]
+// линии и точки проекта — в ядро на Rust (zc_seg): [число линий, число
+// точек, линии по 6 чисел, точки по 3]
+// pre — числа перед ними (у врезки текста — её отрезки)
+function geomCoreGuides(pre = []){
+  const gl = typeof guides !== 'undefined' && guides ? guides : [];
+  const al = typeof anchors !== 'undefined' && anchors ? anchors : [];
+  const X = geomCore.exports, p0 = pre.length, n = p0 + 2 + gl.length*6 + al.length*3;
+  // сначала zc_seg: он может нарастить память ядра, и прежний buffer отсоединится
+  const sp = X.zc_seg(n);
+  const S = new Float64Array(X.memory.buffer, sp, n);
+  S.set(pre);
+  S[p0] = gl.length; S[p0+1] = al.length;
+  let i = p0 + 2;
+  for(const g of gl){ S.set([g.a.x, g.a.y, g.a.z, g.b.x, g.b.y, g.b.z], i); i += 6; }
+  for(const a of al){ S.set([a.pos.x, a.pos.y, a.pos.z], i); i += 3; }
+}
+function tidySliversRust(before, maxLen){
+  const nBefore = before.length;
+  geomCoreGuides();
+  const out = geomCoreRun('zc_tidy_slivers', before, maxLen);
+  if(out) setMeshFromArray(out);
   const pos = mesh.geometry.attributes.position.array;
   return pos.length === nBefore ? 0 : Math.max(1, (nBefore - pos.length) / 9);
 }
@@ -691,6 +883,11 @@ function cleanupMesh(){
 // фаза 2: треугольник, чей центроид накрыт противоположным копланарным,
 // удаляется (с обеих сторон пары «материал—стенка»).
 function healCoplanarOverlaps(){
+  if(geomRustOn()){ // обе фазы на Rust (core/), бит в бит
+    const out = geomCoreRun('zc_heal_coplanar', mesh.geometry.attributes.position.array);
+    if(out) setMeshFromArray(out);
+    return;
+  }
   const planeGroups = () => {
     const pos = mesh.geometry.attributes.position.array;
     const groups = new Map();
@@ -929,6 +1126,11 @@ function healTJunctions(){
 // отрицательный — поэтому рёбра выбираются, а грани нет). Пустоту не
 // вычитаем — такие оболочки удаляем целиком.
 function removeInvertedShells(){
+  if(geomRustOn()){ // на Rust (core/), бит в бит
+    const out = geomCoreRun('zc_remove_inverted_shells', mesh.geometry.attributes.position.array);
+    if(out) setMeshFromArray(out);
+    return;
+  }
   const pos = mesh.geometry.attributes.position.array;
   const nT = pos.length/9;
   if(nT < 4) return;
@@ -1024,6 +1226,16 @@ function exactBool(aTris, bTris, op, useManifold){
 // стоит на грани куба) — у совпавших кусков своё правило, как в Fusion:
 // при объединении встречные грани исчезают, попутные остаются одной
 function meshBoolean(aTris, bTris, op){
+  if(geomRustOn()){ // на Rust (core/), бит в бит; до earcut three дошло — считает JS ниже
+    const X = geomCore.exports, nA = aTris.length * 9, n = 1 + nA + bTris.length * 9;
+    const sp = X.zc_seg(n); // сначала zc_seg: он может нарастить память
+    const S = new Float64Array(X.memory.buffer, sp, n);
+    S[0] = nA;
+    let i = 1;
+    for(const T of [aTris, bTris]) for(const t of T) for(const v of t){ S[i++] = v.x; S[i++] = v.y; S[i++] = v.z; }
+    const len = X.zc_mesh_boolean(op === 'union' ? 0 : op === 'intersect' ? 2 : 1);
+    if(X.zc_stat() === 0) return new Float32Array(X.memory.buffer, X.zc_out(), len).slice();
+  }
   const EPS = 2e-5, f = Math.fround;
   // точки пересечения ближе POOL — одна точка: две точки в 2.2e-5 мм друг от
   // друга (чуть больше EPS, но в одном ключе редактора) давали щепку и
@@ -1215,23 +1427,33 @@ function meshBoolean(aTris, bTris, op){
     return votes >= 2;
   };
   const shell = (T, flipIt) => T.flatMap(([i, j, k]) => (flipIt ? [i, k, j] : [i, j, k]).flatMap(v => [P[v].x, P[v].y, P[v].z]));
-  if(!pairs){ // не касаются: куски B внутри A или врозь, либо A внутри B
+  if(!pairs){
+    // не касаются гранями: каждая оболочка A и каждая оболочка B целиком
+    // внутри другого тела или снаружи. Раньше «A внутри B» проверялось по
+    // первому треугольнику A — у модели из нескольких тел это одна оболочка
+    // (резак, накрывший отдельное тело, его не трогал). Бит в бит с ядром
     const cen = ([i, j, k]) => P[i].clone().add(P[j]).add(P[k]).multiplyScalar(1/3);
-    if(TA.length && inside(cen(TA[0]), TB))
-      return new Float32Array(op === 'union' ? shell(TB) : op === 'intersect' ? shell(TA) : []);
-    const par = TB.map((_, i) => i), root = i => { while(par[i] !== i){ par[i] = par[par[i]]; i = par[i]; } return i; };
-    const byV = new Map();
-    TB.forEach((t, i) => { for(const v of t){ const j = byV.get(v); if(j === undefined) byV.set(v, i); else { const r1 = root(i), r2 = root(j); if(r1 !== r2) par[r1] = r2; } } });
-    const comps = new Map(); TB.forEach((t, i) => { const r = root(i); if(!comps.has(r)) comps.set(r, []); comps.get(r).push(t); });
-    // пересечение начинается с пустоты: от A остаётся только то, что внутри B,
-    // а этот путь — когда тела вообще не пересекаются гранями
-    let out = op === 'intersect' ? [] : shell(TA);
-    for(const c of comps.values()){
-      const inA = inside(cen(c[0]), TA);
+    // оболочки по общим вершинам: номер у каждого треугольника, первые треугольники
+    const compsOf = T => {
+      const par = T.map((_, i) => i), root = i => { while(par[i] !== i){ par[i] = par[par[i]]; i = par[i]; } return i; };
+      const byV = new Map();
+      T.forEach((t, i) => { for(const v of t){ const j = byV.get(v); if(j === undefined) byV.set(v, i); else { const r1 = root(i), r2 = root(j); if(r1 !== r2) par[r1] = r2; } } });
+      const idx = new Map(), of = [], first = [];
+      T.forEach((t, i) => { const r = root(i); if(!idx.has(r)){ idx.set(r, first.length); first.push(i); } of.push(idx.get(r)); });
+      return {of, first};
+    };
+    // A: остаются оболочки снаружи B (у пересечения — внутри), в своём порядке
+    const ca = compsOf(TA);
+    const keepA = ca.first.map(i => inside(cen(TA[i]), TB) === (op === 'intersect'));
+    let out = shell(TA.filter((t, i) => keepA[ca.of[i]]));
+    // B: снаружи A — к объединению, внутри A — к пересечению и (вывернутой) к вычитанию
+    const cb = compsOf(TB);
+    cb.first.forEach((i0, ci) => {
+      const inA = inside(cen(TB[i0]), TA), c = TB.filter((t, i) => cb.of[i] === ci);
       if(op === 'union' && !inA) out = out.concat(shell(c));
       if(op === 'intersect' && inA) out = out.concat(shell(c));
       if(op === 'subtract' && inA) out = out.concat(shell(c, true));
-    }
+    });
     return new Float32Array(out);
   }
   // перетриангуляция одного треугольника с отрезками
@@ -1545,6 +1767,13 @@ function meshHealthOf(pos){
 // сетке остаются щели (два скругления с общим углом давали 6 открытых рёбер)
 function weldVertices(eps){
   const pos = mesh.geometry.attributes.position.array;
+  if(geomRustOn()){ // на Rust (core/), бит в бит; сетка правится на месте, как в JS
+    const out = geomCoreRun('zc_weld_vertices', pos, eps);
+    if(!out) return false;
+    pos.set(out);
+    mesh.geometry.attributes.position.needsUpdate = true;
+    return true;
+  }
   const grid = new Map();
   const cellKey = (i, j, k) => i + ',' + j + ',' + k;
   let changed = false;
@@ -1581,6 +1810,12 @@ function weldVertices(eps){
 // её треугольник остаётся в своей плоскости и не выворачивается. Концы
 // нарисованных линий и точки не трогаем — на них держатся области граней
 function collapseCollinearVertices(){
+  if(geomRustOn()){ // все 20 проходов с чисткой — один вызов ядра, бит в бит
+    geomCoreGuides();
+    const out = geomCoreRun('zc_collapse_collinear', mesh.geometry.attributes.position.array);
+    if(out) setMeshFromArray(out);
+    return geomCore.exports.zc_stat();
+  }
   const TOL = 0.002;
   const protectedPts = [];
   for(const g of guides) protectedPts.push(g.a, g.b);
@@ -1811,6 +2046,11 @@ function dropFlapSlivers(){
   return dropped;
 }
 function healAll(){
+  if(geomRustOn()){ // весь ремонт — один вызов ядра на Rust, бит в бит
+    const out = geomCoreRun('zc_heal_all', mesh.geometry.attributes.position.array);
+    if(out) setMeshFromArray(out);
+    return;
+  }
   weldVertices(0.0015); // полтора кванта: сшивает только «расщеплённые» точки
   cleanupMesh();
   healCoplanarOverlaps(); // самый дорогой проход — ровно один раз
@@ -1823,6 +2063,11 @@ function healAll(){
 }
 // Добивка после сшивки Т-стыков (общая для healAll и гравировки текста)
 function healCracks(){
+  if(geomRustOn()){ // вся добивка — один вызов ядра на Rust, бит в бит
+    const out = geomCoreRun('zc_heal_cracks', mesh.geometry.attributes.position.array);
+    if(out) setMeshFromArray(out);
+    return;
+  }
   // Трещины вдоль рёбер: точки пересечения у соседних граней после булевых
   // расходятся на сотые мм (65.59 и 65.60), обе стороны ребра остаются
   // «граничными» — рёбра рисовались обрывками линий вокруг выреза. Если после
@@ -2032,6 +2277,14 @@ function solidBoolMesh(pos, tris, op, round){
   }
   if(!out) out = meshBoolean(body, tool, bop);
   if(!out.length) throw new Error('the result is empty');
+  if(geomRustOn()){ // весь ремонт после булевой — один вызов ядра, бит в бит
+    geomCoreGuides();
+    const r = geomCoreRun('zc_solid_bool_finish', out);
+    if(geomCore.exports.zc_stat() === 0){
+      setMeshFromArray(r || new Float32Array(0));
+      return mesh.geometry.attributes.position.array;
+    }
+  }
   // Т-стыки на вырожденных треугольниках — сначала сварка микрорёбер, потом
   // честный разрез соседа (resolveDegenerate). Если результат с дефектом —
   // пробуем и прежний путь (выбросить вырожденные и лечить) и берём тот, где
@@ -2201,6 +2454,10 @@ function bevelRoundCore(base, tools, corners, orders){
     const arr = new Float32Array(body.length * 9);
     let k = 0;
     for(const t of body) for(const v of t){ arr[k++] = q(v.x); arr[k++] = q(v.y); arr[k++] = q(v.z); }
+    if(geomRustOn()){ // healAfterBool и уборка ниже — один вызов ядра, бит в бит
+      geomCoreGuides();
+      setMeshFromArray(geomCoreRun('zc_bevel_finish', arr) || new Float32Array(0));
+    } else {
     setMeshFromArray(arr);
     healAfterBool();
     // стык нескольких скруглений: убрать вершины-разрезы на прямых и
@@ -2220,6 +2477,22 @@ function bevelRoundCore(base, tools, corners, orders){
         if(b1.open > b0.open || b1.nm > b0.nm || Math.abs(b1.vol - b0.vol) > Math.max(0.05, Math.abs(b0.vol) * 1e-5))
           setMeshFromArray(pre);
       }
+    }
+    // загибы (две иглы друг на друге у торца фаски — косое ребро крыши
+    // полки, 1 мм) — тот же ремонт, что у solidBoolMesh; берём, только если
+    // сетка осталась замкнутой, загибов меньше и объём тот же. Бит в бит с ядром
+    {
+      const cur = mesh.geometry.attributes.position.array.slice(), f0 = foldedEdgeCount(cur);
+      if(f0 > 0){
+        const o0 = openEdgeCount(), n0 = nonManifoldEdgeCount(), v0 = meshVolumeOf(cur);
+        try{
+          setMeshFromArray(repairFoldPairs(cur)); cleanupMesh();
+          const m = mesh.geometry.attributes.position.array;
+          if(!(openEdgeCount() <= o0 && nonManifoldEdgeCount() <= n0 && foldedEdgeCount(m) < f0 &&
+               Math.abs(meshVolumeOf(m) - v0) <= Math.max(0.05, Math.abs(v0) * 1e-5))) setMeshFromArray(cur);
+        }catch(err){ setMeshFromArray(cur); }
+      }
+    }
     }
     // Скругление не вправе рвать тело: много рёбер разом (17 по углам
     // полки) давали дыры, а окно молча показывало и принимало результат —
@@ -2241,6 +2514,14 @@ function bevelRoundCore(base, tools, corners, orders){
 // BAR» на пластине — 433 немногообразных ребра и 7921 щепка) — тот же ремонт,
 // что у гравировки, плюс чистка щепок
 function textCarveCore(segs){
+  if(geomRustOn()){ // рез, ремонт, перерез углов и заливка дыр — один вызов ядра, бит в бит
+    const pre = [segs.length];
+    for(const [A, B] of segs) pre.push(A.x, A.y, A.z, B.x, B.y, B.z);
+    geomCoreGuides(pre);
+    const out = geomCoreRun('zc_text_carve', mesh.geometry.attributes.position.array);
+    if(out) setMeshFromArray(out);
+    return;
+  }
   // wholeLine 'outline': режет всех, кого сегмент задел, с узким прилипанием
   splitMeshByChords(segs, 'outline');
   const repair = () => {

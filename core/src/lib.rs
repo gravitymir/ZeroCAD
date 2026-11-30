@@ -9,10 +9,42 @@
 //! (`cleanupMesh`) и `heal_tj_loop` — цикл «чистка + Т-стыки до сходимости»,
 //! который в geom.js повторяется в healAll, healCracks и фаске;
 //! `split_mesh_by_chord` (`splitMeshByChord`, врезка линии) и `split_chords` —
-//! пачка врезок за один вызов (контур текста, заживление перекрытий).
+//! пачка врезок за один вызов (контур текста, заживление перекрытий);
+//! `tidy_slivers` (`tidySlivers`) — чистка щепок целиком, с замком линий.
+//! `heal_coplanar_overlaps` (`healCoplanarOverlaps`) — заживление копланарных
+//! перекрытий, обе фазы.
+//! `weld_vertices` (`weldVertices`) и `collapse_collinear_vertices`
+//! (`collapseCollinearVertices`) — сварка расщеплённых точек и вершины на прямых.
+//! Хвост ремонта (`cracks.rs`): `weldOpenVertices`, `dropFlapSlivers`,
+//! `closeSliverHoles`, `healCracks`, `removeInvertedShells` и `heal_all` —
+//! весь `healAll` одним вызовом.
+//! `text_carve` (`textCarveCore`) — врезка контура надписи с ремонтом.
+//! `mesh_boolean` (`meshBoolean`) — точные булевы, вместе с запасным earcut
+//! three (`earcut.rs`); `NeedJs` — только там, где JS бросил бы ошибку.
+//! Ремонт после булевой (`afterbool.rs`): хвост `solidBoolMesh` и
+//! `bevelRoundCore` (сама булева — за JS: Manifold — C++ в wasm).
 
+mod afterbool;
+pub use afterbool::{bevel_finish, folded_edge_count, repair_fold_pairs, resolve_degenerate, solid_bool_finish};
+mod boolean;
+pub mod jsmath;
+pub mod jspow;
+pub use boolean::{mesh_boolean, NeedJs, Op};
 mod chord;
+pub use chord::js_hypot2;
+mod earcut;
+pub use earcut::triangulate_shape;
 pub use chord::{split_chords, split_mesh_by_chord};
+mod collinear;
+mod cracks;
+pub use cracks::{non_manifold_edge_count, boundary_loops, close_sliver_holes, drop_flap_slivers, heal_all, heal_cracks, open_edge_count, remove_inverted_shells, weld_open_vertices};
+pub use collinear::{collapse_collinear_vertices, weld_vertices, Protect};
+mod coplanar;
+pub use coplanar::heal_coplanar_overlaps;
+mod slivers;
+mod text;
+pub use text::text_carve;
+pub use slivers::{collapse_short_edges, flip_needles, tidy_slivers, weld_tiny_edges, Lock};
 
 use std::collections::HashMap;
 use std::hash::{BuildHasherDefault, Hasher};
@@ -52,6 +84,8 @@ impl Hasher for Fx {
 type FxMap<K, V> = HashMap<K, V, BuildHasherDefault<Fx>>;
 
 /// Math.round из JS: ближайшее целое, половина — вверх (к +∞).
+/// Знак нуля не повторён (Math.round(-0.4) в JS — минус ноль): здесь результат
+/// всегда идёт в целое (ключи), а для координат — jsnum::js_round в сервере.
 #[inline]
 fn js_round(x: f64) -> f64 {
     let r = x.floor();
@@ -407,6 +441,162 @@ mod ffi {
         static IN: RefCell<Vec<f32>> = const { RefCell::new(Vec::new()) };
         static OUT: RefCell<Vec<f32>> = const { RefCell::new(Vec::new()) };
         static SEG: RefCell<Vec<f64>> = const { RefCell::new(Vec::new()) };
+        static STAT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    // второе число ответа (например, сколько вершин стянуто)
+    #[unsafe(no_mangle)]
+    pub extern "C" fn zc_stat() -> usize {
+        STAT.with(|c| c.get())
+    }
+
+    // SEG: [число отрезков, отрезки по 6, число линий, число точек, линии
+    // по 6, точки по 3]
+    #[unsafe(no_mangle)]
+    pub extern "C" fn zc_text_carve() -> usize {
+        let (segs, lock) = SEG.with(|s| {
+            let s = s.borrow();
+            let ns = s[0] as usize;
+            let segs: Vec<([f64; 3], [f64; 3])> =
+                s[1..1 + ns * 6].chunks_exact(6).map(|c| ([c[0], c[1], c[2]], [c[3], c[4], c[5]])).collect();
+            let r = &s[1 + ns * 6..];
+            let (ng, na) = (r[0] as usize, r[1] as usize);
+            let g = &r[2..2 + ng * 6];
+            let a = &r[2 + ng * 6..2 + ng * 6 + na * 3];
+            let lock = super::Lock::new(
+                g.chunks_exact(6).map(|c| ([c[0], c[1], c[2]], [c[3], c[4], c[5]])).collect(),
+                &a.chunks_exact(3).map(|c| [c[0], c[1], c[2]]).collect::<Vec<_>>(),
+            );
+            (segs, lock)
+        });
+        put(IN.with(|b| super::text_carve(&b.borrow(), &segs, &lock)))
+    }
+
+    // SEG: [число чисел A, A по 9 на треугольник, B]; op: 0 union, 1 subtract,
+    // 2 intersect. zc_stat: 0 — готово (длина может быть 0), 1 — считать на JS
+    #[unsafe(no_mangle)]
+    pub extern "C" fn zc_mesh_boolean(op: u32) -> usize {
+        let r = SEG.with(|s| {
+            let s = s.borrow();
+            let na = s[0] as usize;
+            let op = match op { 0 => super::Op::Union, 2 => super::Op::Intersect, _ => super::Op::Subtract };
+            super::mesh_boolean(&s[1..1 + na], &s[1 + na..], op)
+        });
+        match r {
+            Ok(v) => {
+                STAT.with(|c| c.set(0));
+                OUT.with(|o| *o.borrow_mut() = v);
+                OUT.with(|o| o.borrow().len())
+            }
+            Err(_) => {
+                STAT.with(|c| c.set(1));
+                OUT.with(|o| o.borrow_mut().clear());
+                0
+            }
+        }
+    }
+
+    // для сверки с THREE.ShapeUtils.triangulateShape: SEG = [число контуров,
+    // точек в каждом (первый — внешний), координаты x,y…]; ответ — номера
+    // вершин (f32), zc_stat 1 — JS упал бы
+    #[unsafe(no_mangle)]
+    pub extern "C" fn zc_triangulate_shape() -> usize {
+        let r = SEG.with(|s| {
+            let s = s.borrow();
+            let nr = s[0] as usize;
+            let mut at = 1 + nr;
+            let mut rings: Vec<Vec<[f64; 2]>> = Vec::new();
+            for k in 0..nr {
+                let n = s[1 + k] as usize;
+                rings.push(s[at..at + 2 * n].chunks_exact(2).map(|c| [c[0], c[1]]).collect());
+                at += 2 * n;
+            }
+            super::triangulate_shape(&rings[0], &rings[1..])
+        });
+        match r {
+            Some(t) => {
+                STAT.with(|c| c.set(0));
+                put(Some(t.iter().flatten().map(|&i| i as f32).collect()))
+            }
+            None => {
+                STAT.with(|c| c.set(1));
+                put(None)
+            }
+        }
+    }
+
+    // SEG — как у zc_tidy_slivers: [число линий, число точек, линии, точки]
+    fn seg_guides() -> (super::Lock, super::Protect) {
+        SEG.with(|s| {
+            let s = s.borrow();
+            let (ng, na) = (s[0] as usize, s[1] as usize);
+            let g = &s[2..2 + ng * 6];
+            let a = &s[2 + ng * 6..2 + ng * 6 + na * 3];
+            let lock = super::Lock::new(
+                g.chunks_exact(6).map(|c| ([c[0], c[1], c[2]], [c[3], c[4], c[5]])).collect(),
+                &a.chunks_exact(3).map(|c| [c[0], c[1], c[2]]).collect::<Vec<_>>(),
+            );
+            let pts: Vec<[f64; 3]> = s[2..2 + ng * 6 + na * 3].chunks_exact(3).map(|c| [c[0], c[1], c[2]]).collect();
+            (lock, super::Protect::new(&pts))
+        })
+    }
+
+    // хвост solidBoolMesh; ответ всегда сетка (может быть пустой), zc_stat 1 —
+    // JS упал бы, считать на JS
+    #[unsafe(no_mangle)]
+    pub extern "C" fn zc_solid_bool_finish() -> usize {
+        let (lock, _) = seg_guides();
+        match IN.with(|b| super::solid_bool_finish(&b.borrow(), &lock)) {
+            Ok(v) => {
+                STAT.with(|c| c.set(0));
+                put(Some(v))
+            }
+            Err(_) => {
+                STAT.with(|c| c.set(1));
+                put(None)
+            }
+        }
+    }
+
+    // хвост bevelRoundCore для одного порядка рёбер; ответ всегда сетка
+    #[unsafe(no_mangle)]
+    pub extern "C" fn zc_bevel_finish() -> usize {
+        let (_, prot) = seg_guides();
+        put(Some(IN.with(|b| super::bevel_finish(&b.borrow(), &prot))))
+    }
+
+    #[unsafe(no_mangle)]
+    pub extern "C" fn zc_heal_cracks() -> usize {
+        put(IN.with(|b| super::heal_cracks(&b.borrow())))
+    }
+
+    #[unsafe(no_mangle)]
+    pub extern "C" fn zc_heal_all() -> usize {
+        put(IN.with(|b| super::heal_all(&b.borrow())))
+    }
+
+    #[unsafe(no_mangle)]
+    pub extern "C" fn zc_remove_inverted_shells() -> usize {
+        put(IN.with(|b| super::remove_inverted_shells(&b.borrow())))
+    }
+
+    #[unsafe(no_mangle)]
+    pub extern "C" fn zc_weld_vertices(eps: f64) -> usize {
+        put(IN.with(|b| super::weld_vertices(&b.borrow(), eps)))
+    }
+
+    // SEG — как у zc_tidy_slivers; защищены концы линий и точки
+    #[unsafe(no_mangle)]
+    pub extern "C" fn zc_collapse_collinear() -> usize {
+        let prot = SEG.with(|s| {
+            let s = s.borrow();
+            let (ng, na) = (s[0] as usize, s[1] as usize);
+            let pts: Vec<[f64; 3]> = s[2..2 + ng * 6 + na * 3].chunks_exact(3).map(|c| [c[0], c[1], c[2]]).collect();
+            super::Protect::new(&pts)
+        });
+        let (out, n) = IN.with(|b| super::collapse_collinear_vertices(&b.borrow(), &prot));
+        STAT.with(|c| c.set(n));
+        put(out)
     }
 
     // отрезки для zc_split_chords: по 7 чисел (A, B, режим), f64 — как у THREE
@@ -418,6 +608,27 @@ mod ffi {
             b.resize(len, 0.0);
             b.as_mut_ptr()
         })
+    }
+
+    // SEG: [число линий, число точек, линии по 6 чисел, точки по 3]
+    #[unsafe(no_mangle)]
+    pub extern "C" fn zc_tidy_slivers(max_len: f64) -> usize {
+        let lock = SEG.with(|s| {
+            let s = s.borrow();
+            let (ng, na) = (s[0] as usize, s[1] as usize);
+            let g = &s[2..2 + ng * 6];
+            let a = &s[2 + ng * 6..2 + ng * 6 + na * 3];
+            super::Lock::new(
+                g.chunks_exact(6).map(|c| ([c[0], c[1], c[2]], [c[3], c[4], c[5]])).collect(),
+                &a.chunks_exact(3).map(|c| [c[0], c[1], c[2]]).collect::<Vec<_>>(),
+            )
+        });
+        put(IN.with(|b| super::tidy_slivers(&b.borrow(), max_len, &lock)))
+    }
+
+    #[unsafe(no_mangle)]
+    pub extern "C" fn zc_heal_coplanar() -> usize {
+        put(IN.with(|b| super::heal_coplanar_overlaps(&b.borrow())))
     }
 
     #[unsafe(no_mangle)]

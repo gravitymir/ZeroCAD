@@ -86,9 +86,9 @@
 
 <!-- commands:begin -->
 
-## Все команды (48)
+## Все команды (51)
 
-_Сгенерировано из `web/tools.js` скриптом `assets/gen_help.py` — правьте описания там и перезапустите скрипт._
+_Сгенерировано из `web/tools.js` и `web/tools_native.js` скриптом `assets/gen_help.py` — правьте описания там и перезапустите скрипт._
 
 - **Состояние и вид:** `get_state`, `screenshot`, `set_view`
 - **Замеры: команды:** `get_measurements`, `add_measurement`, `clear_measurements`
@@ -101,6 +101,7 @@ _Сгенерировано из `web/tools.js` скриптом `assets/gen_hel
 - **Цвет: многоцветная печать:** `paint_face`, `get_paints`
 - **История шагов:** `get_history`, `edit_step`, `delete_step`, `undo`
 - **Машина: обводка по фото и детали:** `trace_car`, `trace_reference`, `name_part`
+- **Без вкладки: файлы сеток (считает сам сервер):** `mesh_check`, `mesh_repair`, `mesh_boolean`
 
 ## Состояние и вид
 
@@ -661,5 +662,37 @@ Name the part of the body under a point, or place a hotspot there. Names are the
 |---|---|---|---|
 | `name` | string | да |  |
 | `point` | [x, y, z] | да | mm; for a part — a point on its face, for a hotspot — where the marker goes |
+
+## Без вкладки: файлы сеток (считает сам сервер)
+
+### `mesh_check`
+
+Check a mesh file (STL, 3MF or a ZeroCAD .zcad project) without opening the editor (works with no browser tab): triangle count, volume (mm³), bounding box, open edges and edges shared by three or more faces (both 0 = a closed solid a slicer accepts), folded edges. The file is a path or a name in exports/.
+
+| параметр | тип | нужен | описание |
+|---|---|---|---|
+| `path` | string | да | mesh file (.stl, .3mf, .zcad): absolute path or a name in exports/ |
+
+### `mesh_repair`
+
+Repair a mesh file (STL, 3MF or .zcad) without opening the editor (works with no browser tab): the same repair the editor runs after a boolean — weld split points, close cracks and T-junctions, drop slivers, unfold folded pairs. Writes the result to exports/ (STL, or 3MF with format) and reports the state before and after. The model in the editor is not touched.
+
+| параметр | тип | нужен | описание |
+|---|---|---|---|
+| `path` | string | да | mesh file (.stl, .3mf, .zcad): absolute path or a name in exports/ |
+| `name` | string |  | name of the result in exports/ (default: <file>_repaired) |
+| `format` | stl \| 3mf |  | file type of the result (default stl) |
+
+### `mesh_boolean`
+
+Boolean of two closed solids from files (STL, 3MF or .zcad) without opening the editor (works with no browser tab): union, subtract (a minus b) or intersect, followed by the editor's repair. Writes the result to exports/ (STL, or 3MF with format). The model in the editor is not touched.
+
+| параметр | тип | нужен | описание |
+|---|---|---|---|
+| `a` | string | да | first solid (.stl, .3mf, .zcad): absolute path or a name in exports/ |
+| `b` | string | да | second solid (.stl, .3mf, .zcad): absolute path or a name in exports/ |
+| `op` | union \| subtract \| intersect | да | operation; subtract is a minus b |
+| `name` | string |  | name of the result in exports/ (default: <a>_<op>_<b>) |
+| `format` | stl \| 3mf |  | file type of the result (default stl) |
 
 <!-- commands:end -->

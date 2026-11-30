@@ -1,0 +1,449 @@
+//! Покраска граней (paint_face): поверхности скруглений, область краски,
+//! поиск грани по точке и нормали, филамент каждого треугольника —
+//! перенос paintRegionAt / curvedRegionAt / inferredSurfs / paintFaceAt /
+//! paintResolve из вкладки, бит в бит
+use crate::agent::Json;
+use crate::jsnum::num;
+use crate::sketch::Guide;
+use crate::solids::{adds, cross, dot, length, normalize, scale, sub, V3};
+use std::collections::{HashMap, HashSet};
+use zc_core::jsmath::{js_asin, js_cos};
+use zc_core::{js_hypot2, js_hypot3, key_of};
+
+/// FILAMENTS: цвета филаментов 1–8 на экране
+pub const FILAMENTS: [&str; 8] = ["#f2f2ee", "#e53935", "#1e88e5", "#43a047", "#fdd835", "#3a3a3a", "#fb8c00", "#8e24aa"];
+
+/// поверхность скругления: {k:'cyl', c, e, r, t0, t1, sag} | {k:'sph', c, r, sag} | {k:'tor', c, e, R, h, r, sag}
+#[derive(Clone, Debug)]
+pub struct Surf {
+    k: u8, // b'c' цилиндр, b's' шар, b't' тор, 0 — неизвестный
+    c: V3,
+    e: V3,
+    r: f64,
+    big_r: f64,
+    h: f64,
+    t0: f64,
+    t1: f64,
+    sag: f64,
+}
+
+fn v3n(j: Option<&Json>) -> V3 {
+    // S.c[0] у отсутствующего поля — исключение во вкладке; здесь NaN
+    match j {
+        Some(Json::Arr(a)) => [num(a.first()), num(a.get(1)), num(a.get(2))],
+        _ => [f64::NAN; 3],
+    }
+}
+
+impl Surf {
+    pub fn from_json(j: &Json) -> Surf {
+        let k = match j.get("k").and_then(Json::as_str) {
+            Some("cyl") => b'c',
+            Some("sph") => b's',
+            Some("tor") => b't',
+            _ => 0,
+        };
+        Surf {
+            k,
+            c: v3n(j.get("c")),
+            e: v3n(j.get("e")),
+            r: num(j.get("r")),
+            big_r: num(j.get("R")),
+            h: num(j.get("h")),
+            t0: num(j.get("t0")),
+            t1: num(j.get("t1")),
+            sag: num(j.get("sag")),
+        }
+    }
+    /// surfDist: до оси / центра (у тора — до средней окружности трубки)
+    fn dist(&self, x: f64, y: f64, z: f64) -> f64 {
+        if self.k == b's' {
+            return js_hypot3(x - self.c[0], y - self.c[1], z - self.c[2]);
+        }
+        let (wx, wy, wz) = (x - self.c[0], y - self.c[1], z - self.c[2]);
+        let t = wx * self.e[0] + wy * self.e[1] + wz * self.e[2];
+        let rho = js_hypot3(wx - t * self.e[0], wy - t * self.e[1], wz - t * self.e[2]);
+        if self.k == b't' {
+            return js_hypot2(rho - self.big_r, t - self.h);
+        }
+        rho
+    }
+    /// surfHas: точка на поверхности (с прогибом хорды)
+    pub fn has(&self, x: f64, y: f64, z: f64) -> bool {
+        let tol = 0.01;
+        if self.k == b't' {
+            let d = self.dist(x, y, z);
+            return d < self.r + tol && d > self.r - self.sag - tol;
+        }
+        if self.k == b's' {
+            let d = js_hypot3(x - self.c[0], y - self.c[1], z - self.c[2]);
+            return d < self.r + tol && d > self.r - self.sag - tol;
+        }
+        let (wx, wy, wz) = (x - self.c[0], y - self.c[1], z - self.c[2]);
+        let t = wx * self.e[0] + wy * self.e[1] + wz * self.e[2];
+        if t < self.t0 - tol || t > self.t1 + tol {
+            return false;
+        }
+        let d = js_hypot3(wx - t * self.e[0], wy - t * self.e[1], wz - t * self.e[2]);
+        d < self.r + tol && d > self.r - self.sag - tol
+    }
+}
+
+fn dist3(a: V3, b: V3) -> f64 {
+    length(sub(a, b))
+}
+
+/// inferredSurfs: скругления старых моделей — по жёстким линиям полос
+pub fn inferred_surfs(hard: &[(V3, V3)]) -> Vec<Surf> {
+    struct Line {
+        a: V3,
+        b: V3,
+        e: V3,
+    }
+    let mut list: Vec<Surf> = Vec::new();
+    let lines: Vec<Line> = hard
+        .iter()
+        .filter_map(|&(a, b)| {
+            let d = sub(b, a);
+            let l = length(d);
+            if l > 1e-6 { Some(Line { a, b, e: scale(d, 1.0 / l) }) } else { None }
+        })
+        .collect();
+    let mut groups: Vec<(V3, Vec<usize>)> = Vec::new();
+    for (i, l) in lines.iter().enumerate() {
+        match groups.iter_mut().find(|g| dot(g.0, l.e).abs() > 0.99999) {
+            Some(g) => g.1.push(i),
+            None => groups.push((l.e, vec![i])),
+        }
+    }
+    struct Cand {
+        cx: f64,
+        cy: f64,
+        r: f64,
+        i: usize,
+        chord: f64,
+    }
+    for (e, items) in &groups {
+        if items.len() < 3 {
+            continue;
+        }
+        let e = *e;
+        let base = if e[2].abs() < 0.9 { [0.0, 0.0, 1.0] } else { [1.0, 0.0, 0.0] };
+        let u = normalize(cross(base, e));
+        let v = cross(e, u);
+        let o = lines[items[0]].a;
+        let q: Vec<[f64; 2]> = items.iter().map(|&li| {
+            let w = sub(lines[li].a, o);
+            [dot(w, u), dot(w, v)]
+        }).collect();
+        let mut cands: Vec<Cand> = Vec::new();
+        for i in 0..q.len() {
+            let mut nb: Vec<(usize, f64)> = q
+                .iter()
+                .enumerate()
+                .map(|(j, p)| (j, js_hypot2(p[0] - q[i][0], p[1] - q[i][1])))
+                .filter(|x| x.0 != i && x.1 > 1e-4)
+                .collect();
+            nb.sort_by(|x, y| {
+                let d = x.1 - y.1;
+                if d < 0.0 { std::cmp::Ordering::Less } else if d > 0.0 { std::cmp::Ordering::Greater } else { std::cmp::Ordering::Equal }
+            });
+            nb.truncate(2);
+            if nb.len() < 2 {
+                continue;
+            }
+            let (a, b, c) = (q[i], q[nb[0].0], q[nb[1].0]);
+            let dd = 2.0 * (a[0] * (b[1] - c[1]) + b[0] * (c[1] - a[1]) + c[0] * (a[1] - b[1]));
+            if dd.abs() < 1e-9 {
+                continue;
+            }
+            let a2 = a[0] * a[0] + a[1] * a[1];
+            let b2 = b[0] * b[0] + b[1] * b[1];
+            let c2 = c[0] * c[0] + c[1] * c[1];
+            let cx = (a2 * (b[1] - c[1]) + b2 * (c[1] - a[1]) + c2 * (a[1] - b[1])) / dd;
+            let cy = (a2 * (c[0] - b[0]) + b2 * (a[0] - c[0]) + c2 * (b[0] - a[0])) / dd;
+            let r = js_hypot2(a[0] - cx, a[1] - cy);
+            if r > 0.2 && r < 100.0 {
+                cands.push(Cand { cx, cy, r, i, chord: nb[0].1 });
+            }
+        }
+        let mut used = vec![false; cands.len()];
+        for ci in 0..cands.len() {
+            if used[ci] {
+                continue;
+            }
+            let c = &cands[ci];
+            let same: Vec<usize> = (0..cands.len())
+                .filter(|&oi| {
+                    let o = &cands[oi];
+                    !used[oi] && js_hypot2(o.cx - c.cx, o.cy - c.cy) < 0.02 && (o.r - c.r).abs() < 0.02
+                })
+                .collect();
+            for &oi in &same {
+                used[oi] = true;
+            }
+            let mut members: Vec<usize> = Vec::new();
+            for &oi in &same {
+                if !members.contains(&cands[oi].i) {
+                    members.push(cands[oi].i);
+                }
+            }
+            if members.len() < 3 {
+                continue;
+            }
+            let c3 = adds(adds(o, u, c.cx), v, c.cy);
+            let (mut t0, mut t1, mut chord) = (f64::INFINITY, f64::NEG_INFINITY, 0.0f64);
+            for &oi in &same {
+                chord = js_max(chord, cands[oi].chord);
+            }
+            for &mi in &members {
+                let l = &lines[items[mi]];
+                for p in [l.a, l.b] {
+                    let t = dot(sub(p, c3), e);
+                    t0 = js_min(t0, t);
+                    t1 = js_max(t1, t);
+                }
+            }
+            let half = js_asin(js_min(1.0, chord / (2.0 * c.r)));
+            list.push(Surf {
+                k: b'c',
+                c: c3,
+                e,
+                r: c.r,
+                big_r: f64::NAN,
+                h: f64::NAN,
+                t0: t0 - c.r,
+                t1: t1 + c.r,
+                sag: c.r * (1.0 - js_cos(half)) * 1.2,
+            });
+        }
+    }
+    // шары углов: оси двух выкружек одного радиуса под 90° пересекаются
+    let cyl = list.clone();
+    for i in 0..cyl.len() {
+        for j in i + 1..cyl.len() {
+            let (a, b) = (&cyl[i], &cyl[j]);
+            if (a.r - b.r).abs() > 0.02 {
+                continue;
+            }
+            let (ea, eb) = (a.e, b.e);
+            if dot(ea, eb).abs() > 0.05 {
+                continue;
+            }
+            let (pa, pb) = (a.c, b.c);
+            let w = sub(pa, pb);
+            let bb = dot(ea, eb);
+            let d = dot(ea, w);
+            let e2 = dot(eb, w);
+            let den = 1.0 - bb * bb;
+            let sa = (bb * e2 - d) / den;
+            let sb = (e2 - bb * d) / den;
+            let xa = adds(pa, ea, sa);
+            let xb = adds(pb, eb, sb);
+            if dist3(xa, xb) > 0.02 {
+                continue;
+            }
+            let x = scale([xa[0] + xb[0], xa[1] + xb[1], xa[2] + xb[2]], 0.5);
+            if list.iter().any(|s| s.k == b's' && js_hypot3(s.c[0] - x[0], s.c[1] - x[1], s.c[2] - x[2]) < 0.02) {
+                continue;
+            }
+            list.push(Surf {
+                k: b's',
+                c: x,
+                e: [f64::NAN; 3],
+                r: a.r,
+                big_r: f64::NAN,
+                h: f64::NAN,
+                t0: f64::NAN,
+                t1: f64::NAN,
+                sag: js_max(a.sag, b.sag) * 1.5,
+            });
+        }
+    }
+    list
+}
+
+fn js_max(a: f64, b: f64) -> f64 {
+    if a.is_nan() || b.is_nan() { f64::NAN } else if b > a { b } else { a }
+}
+fn js_min(a: f64, b: f64) -> f64 {
+    if a.is_nan() || b.is_nan() { f64::NAN } else if b < a { b } else { a }
+}
+
+/// всё, что нужно области краски: сетка, линии, поверхности скруглений
+pub struct Ctx<'a> {
+    pub pos: &'a [f32],
+    pub guides: &'a [Guide],
+    pub surfs: Vec<Surf>, // curvedSurfs.concat(inferredSurfs())
+}
+
+impl<'a> Ctx<'a> {
+    pub fn new(pos: &'a [f32], guides: &'a [Guide], recorded: Option<&Json>, hard: &[(V3, V3)]) -> Ctx<'a> {
+        let mut surfs: Vec<Surf> = match recorded {
+            Some(Json::Arr(l)) => l.iter().map(Surf::from_json).collect(),
+            _ => Vec::new(),
+        };
+        surfs.extend(inferred_surfs(hard));
+        Ctx { pos, guides, surfs }
+    }
+
+    fn tri_on(&self, u: usize) -> bool {
+        let p = self.pos;
+        let o = u * 9;
+        let f = |i: usize| p[o + i] as f64;
+        let cx = (f(0) + f(3) + f(6)) / 3.0;
+        let cy = (f(1) + f(4) + f(7)) / 3.0;
+        let cz = (f(2) + f(5) + f(8)) / 3.0;
+        for s in &self.surfs {
+            if s.has(f(0), f(1), f(2)) && s.has(f(3), f(4), f(5)) && s.has(f(6), f(7), f(8))
+                && s.dist(cx, cy, cz) < s.r - 0.15 * s.sag
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// curvedRegionAt(t): связная область на скруглениях вокруг t
+    fn curved_region_at(&self, t: usize) -> Option<Vec<usize>> {
+        if self.surfs.is_empty() || !self.tri_on(t) {
+            return None;
+        }
+        let p = self.pos;
+        let nt = p.len() / 9;
+        let key = |o: usize| key_of(p[o] as f64, p[o + 1] as f64, p[o + 2] as f64);
+        let mut em: HashMap<((i64, i64, i64), (i64, i64, i64)), Vec<usize>> = HashMap::new();
+        for u in 0..nt {
+            if !self.tri_on(u) {
+                continue;
+            }
+            for e in 0..3 {
+                let (k1, k2) = (key(u * 9 + e * 3), key(u * 9 + ((e + 1) % 3) * 3));
+                if k1 == k2 {
+                    continue;
+                }
+                let ek = if k1 < k2 { (k1, k2) } else { (k2, k1) };
+                em.entry(ek).or_default().push(u);
+            }
+        }
+        let mut seen = vec![false; nt];
+        let mut out = vec![t];
+        let mut stack = vec![t];
+        seen[t] = true;
+        while let Some(u) = stack.pop() {
+            for e in 0..3 {
+                let (k1, k2) = (key(u * 9 + e * 3), key(u * 9 + ((e + 1) % 3) * 3));
+                if k1 == k2 {
+                    continue;
+                }
+                let ek = if k1 < k2 { (k1, k2) } else { (k2, k1) };
+                if let Some(l) = em.get(&ek) {
+                    for &v in l {
+                        if !seen[v] {
+                            seen[v] = true;
+                            out.push(v);
+                            stack.push(v);
+                        }
+                    }
+                }
+            }
+        }
+        Some(out)
+    }
+
+    /// paintRegionAt(t): всё скругление целиком или плоская область грани
+    pub fn region_at(&self, t: usize) -> Vec<usize> {
+        self.curved_region_at(t).unwrap_or_else(|| crate::face::face_patch_at(self.pos, self.guides, t).tris)
+    }
+}
+
+/// paintFaceAt: грань краски по точке и нормали; грань сдвинули — лучом вдоль нормали
+pub fn face_of(pos: &[f32], probe: &mut Option<crate::face::Probe>, p: V3, n: V3) -> Option<usize> {
+    let n = normalize(n);
+    if let Some(t) = crate::solids::face_at(pos, p, Some(n)) {
+        return Some(t);
+    }
+    let pr = probe.get_or_insert_with(|| crate::face::Probe::new(pos));
+    let origin = adds(p, n, 500.0);
+    let dir = [-n[0], -n[1], -n[2]];
+    for (_, t) in pr.hits(origin, dir, 1000.0, true) {
+        if dot(crate::solids::tri_normal(pos, t), n) > 0.999 {
+            return Some(t);
+        }
+    }
+    None
+}
+
+/// краска проекта: {p, n, f}
+pub struct Paint {
+    pub p: Json,
+    pub n: Json,
+    pub f: f64,
+}
+impl Paint {
+    pub fn list(j: &Json) -> Vec<Paint> {
+        match j {
+            Json::Arr(l) => l
+                .iter()
+                .map(|x| Paint { p: x.get("p").cloned().unwrap_or(Json::Null), n: x.get("n").cloned().unwrap_or(Json::Null), f: num(x.get("f")) })
+                .collect(),
+            _ => Vec::new(),
+        }
+    }
+    pub fn to_json(list: &[Paint]) -> Json {
+        Json::Arr(list.iter().map(|x| Json::obj(vec![("p", x.p.clone()), ("n", x.n.clone()), ("f", Json::Num(x.f))])).collect())
+    }
+    pub fn pn(&self) -> (V3, V3) {
+        (v3n(Some(&self.p)), v3n(Some(&self.n)))
+    }
+}
+
+/// paintResolve: филамент каждого треугольника (0 — не крашено, поздняя
+/// краска сверху) и «потеряна» у каждой краски
+pub fn resolve(ctx: &Ctx, paints: &[Paint]) -> (Vec<u8>, Vec<bool>) {
+    let mut out = vec![0u8; ctx.pos.len() / 9];
+    let mut lost = Vec::with_capacity(paints.len());
+    let mut probe = None;
+    for pt in paints {
+        let (p, n) = pt.pn();
+        match face_of(ctx.pos, &mut probe, p, n) {
+            Some(t) => {
+                lost.push(false);
+                // out[u] = pt.f (Uint8Array: по модулю 256)
+                let f = if pt.f.is_finite() { (pt.f.trunc().rem_euclid(256.0)) as u8 } else { 0 };
+                for u in ctx.region_at(t) {
+                    out[u] = f;
+                }
+            }
+            None => lost.push(true),
+        }
+    }
+    (out, lost)
+}
+
+/// paintFaces(faces, f): покрасить грани [(точка, нормаль)] филаментом f
+/// (1 — снять). Ответ — по каждой грани {filament, triangles} или {lost}
+pub fn paint_faces(ctx: &Ctx, paints: &mut Vec<Paint>, faces: &[(V3, V3)], f: f64) -> Result<Vec<Json>, String> {
+    if !(f >= 1.0 && f <= 8.0) {
+        return Err("filament must be 1…8".into());
+    }
+    let mut res = Vec::new();
+    let mut probe = None;
+    for &(p, n) in faces {
+        let Some(t) = crate::solids::face_at(ctx.pos, p, Some(normalize(n))) else {
+            res.push(Json::obj(vec![("lost", Json::Bool(true))]));
+            continue;
+        };
+        let set: HashSet<usize> = ctx.region_at(t).into_iter().collect();
+        paints.retain(|pt| {
+            let (pp, pn) = pt.pn();
+            !matches!(face_of(ctx.pos, &mut probe, pp, pn), Some(u) if set.contains(&u))
+        });
+        if f > 1.0 {
+            let a = |v: V3| Json::Arr(v.iter().map(|&x| Json::Num(x)).collect());
+            paints.push(Paint { p: a(p), n: a(n), f });
+        }
+        res.push(Json::obj(vec![("filament", Json::Num(f)), ("triangles", Json::Num(set.len() as f64))]));
+    }
+    Ok(res)
+}

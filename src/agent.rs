@@ -77,7 +77,7 @@ impl Json {
                     if n.fract() == 0.0 && n.abs() < 1e15 {
                         out.push_str(&format!("{}", *n as i64));
                     } else {
-                        out.push_str(&format!("{n}"));
+                        out.push_str(&crate::export::js_num_str(*n));
                     }
                 } else {
                     out.push_str("null");
@@ -298,8 +298,9 @@ struct Bridge {
     pending: std::collections::HashSet<u64>,
     /// команды, получение которых вкладка уже подтвердила (POST /agent/ack)
     acked: std::collections::HashSet<u64>,
-    /// команда, которую вкладка считает прямо сейчас: id, имя, когда начали
-    inflight: Option<(u64, String, Instant)>,
+    /// команда, которую вкладка считает прямо сейчас: id, имя, когда начали,
+    /// какая вкладка
+    inflight: Option<(u64, String, Instant, u64)>,
     /// инструменты из реестра команд вкладки
     tools: Option<Json>,
     build: String,
@@ -314,6 +315,10 @@ fn bridge() -> &'static (Mutex<Bridge>, Condvar) {
             let (m, _) = bridge();
             let mut st = m.lock().unwrap();
             st.tabs.retain_mut(|t| t.stream.write_all(b": ping\n\n").and_then(|_| t.stream.flush()).is_ok());
+            // вкладка, считавшая команду, закрылась — ответа уже не будет
+            if st.inflight.as_ref().is_some_and(|f| !st.tabs.iter().any(|t| t.id == f.3)) {
+                st.inflight = None;
+            }
             // ведущая вкладка закрылась — ведёт следующая (последняя открытая)
             if st.leader.map_or(false, |id| !st.tabs.iter().any(|t| t.id == id)) {
                 st.leader = st.tabs.last().map(|t| t.id);
@@ -370,8 +375,13 @@ pub fn open_events(mut stream: TcpStream, tab: Option<u64>) {
         st.next_tab += 1;
         st.next_tab
     });
-    // та же вкладка после F5 — не вторая копия
+    // та же вкладка после F5 — не вторая копия. Команду, которую она
+    // считала до перезагрузки, новая страница не досчитает: мост свободен
+    // (раньше он 10 минут отвечал «ещё считает»)
     st.tabs.retain(|t| t.id != id);
+    if st.inflight.as_ref().is_some_and(|f| f.3 == id) {
+        st.inflight = None;
+    }
     st.tabs.push(Tab { id, stream, stale: false });
     // только что открытая вкладка и есть та, на которую смотрит пользователь
     st.leader = Some(id);
@@ -394,11 +404,23 @@ pub fn ack(body: &[u8]) -> bool {
 pub fn bye(body: &[u8]) -> bool {
     let Some(v) = std::str::from_utf8(body).ok().and_then(Json::parse) else { return false };
     let Some(id) = v.get("tab").and_then(Json::as_f64) else { return false };
-    let (m, _) = bridge();
+    let (m, cv) = bridge();
     let mut st = m.lock().unwrap();
     st.tabs.retain(|t| t.id != id as u64);
     if st.leader == Some(id as u64) {
         st.leader = st.tabs.last().map(|t| t.id);
+    }
+    // она считала команду (F5 посреди команды): ответа не будет — ждущий
+    // агент сразу получает ошибку, мост свободен. Раньше он 10 минут
+    // отвечал «ZeroCAD is still running …»
+    if let Some((cmd, tool)) = st.inflight.as_ref().filter(|f| f.3 == id as u64).map(|f| (f.0, f.1.clone())) {
+        st.inflight = None;
+        if st.pending.contains(&cmd) {
+            let err = Json::obj(vec![("id", Json::Num(cmd as f64)), ("ok", Json::Bool(false)),
+                ("error", Json::Str(format!("the editor tab was reloaded or closed while running '{tool}' — the command did not finish")))]);
+            st.results.insert(cmd, err);
+        }
+        cv.notify_all();
     }
     true
 }
@@ -473,7 +495,7 @@ pub fn result(body: &[u8]) -> bool {
     let mut st = m.lock().unwrap();
     let id = id as u64;
     // вкладка досчитала и свободна — даже если этого ответа уже никто не ждёт
-    if st.inflight.as_ref().map(|(i, _, _)| *i) == Some(id) {
+    if st.inflight.as_ref().map(|f| f.0) == Some(id) {
         st.inflight = None;
     }
     // ответ, которого никто не ждёт (опоздал после таймаута), раньше оседал
@@ -491,7 +513,7 @@ fn call_tab(tool: &str, args: &Json, timeout: Duration) -> Result<Json, String> 
     let mut st = m.lock().unwrap();
     // предыдущая команда ещё считается: слать вторую поверх нельзя — вкладка
     // однопоточная, и агент получил бы ответы вперемешку
-    if let Some((_, busy, since)) = st.inflight.clone() {
+    if let Some((_, busy, since, _)) = st.inflight.clone() {
         if since.elapsed() < STUCK_AFTER {
             return Err(format!(
                 "ZeroCAD is still running '{busy}' ({} s so far). Wait for it to finish before sending another command.",
@@ -547,7 +569,8 @@ fn call_tab(tool: &str, args: &Json, timeout: Duration) -> Result<Json, String> 
         st.tabs.retain(|t| t.id != lead_id); // закрылась или молчит
         st.leader = None;
     }
-    st.inflight = Some((id, tool.to_string(), Instant::now()));
+    let lead = st.leader.unwrap_or(0);
+    st.inflight = Some((id, tool.to_string(), Instant::now(), lead));
     let deadline = Instant::now() + timeout;
     let out = loop {
         if let Some(r) = st.results.remove(&id) {
@@ -569,7 +592,11 @@ fn call_tab(tool: &str, args: &Json, timeout: Duration) -> Result<Json, String> 
 }
 
 fn no_tab_message() -> String {
-    format!("ZeroCAD is not open in a browser. Open http://127.0.0.1:{} and try again.", crate::port())
+    format!(
+        "ZeroCAD is not open in a browser. Open http://127.0.0.1:{} and try again. Without the editor these work: {}, mesh_check, mesh_repair, mesh_boolean.",
+        crate::port(),
+        crate::doc::COMMANDS.join(", ")
+    )
 }
 
 // ---------------- MCP ----------------
@@ -579,8 +606,21 @@ fn no_tab_message() -> String {
 /// подтверждать версию, о которой мы ничего не знаем, нельзя.
 const PROTOCOL_VERSIONS: [&str; 3] = ["2025-06-18", "2025-03-26", "2024-11-05"];
 
+/// есть ли живая вкладка (не устаревшая страница), которой можно отдать команду
+fn tab_live() -> bool {
+    let (m, _) = bridge();
+    m.lock().unwrap().tabs.iter().any(|t| !t.stale)
+}
+
 /// POST /mcp: один JSON-RPC запрос → (HTTP-статус, тело JSON или пусто)
+#[cfg(test)]
 pub fn mcp(body: &[u8]) -> (&'static str, String) {
+    mcp_with(body, false)
+}
+
+/// headless — команды, которые умеет документ на сервере (doc.rs), считает
+/// он, даже при открытой вкладке
+pub fn mcp_with(body: &[u8], headless: bool) -> (&'static str, String) {
     let Some(req) = std::str::from_utf8(body).ok().and_then(Json::parse) else {
         return ("400 Bad Request", rpc_error(Json::Null, -32700, "parse error"));
     };
@@ -639,11 +679,39 @@ pub fn mcp(body: &[u8]) -> (&'static str, String) {
             // считал, что ZeroCAD ничего не умеет; listChanged = false обещает,
             // что список больше не поменяется, так что узнать правду было
             // неоткуда. Теперь ответ всегда полный и мгновенный.
-            Json::obj(vec![("tools", st.tools.clone().unwrap_or_else(embedded_tools))])
+            //
+            // К ним — команды без вкладки (web/tools_native.js): их считает
+            // сам сервер, ядром на Rust.
+            let mut list = match st.tools.clone().unwrap_or_else(embedded_tools) {
+                Json::Arr(v) => v,
+                _ => vec![],
+            };
+            if let Json::Arr(n) = crate::native::tools() {
+                for t in n {
+                    let name = t.get("name").and_then(Json::as_str).unwrap_or("").to_string();
+                    if !list.iter().any(|x| x.get("name").and_then(Json::as_str) == Some(name.as_str())) {
+                        list.push(t);
+                    }
+                }
+            }
+            Json::obj(vec![("tools", Json::Arr(list))])
         }
         "tools/call" => {
             let name = params.get("name").and_then(Json::as_str).unwrap_or("").to_string();
             let args = params.get("arguments").cloned().unwrap_or(Json::Obj(vec![]));
+            // модель без вкладки: вкладки нет (или ?headless=1) — команду,
+            // которую умеет документ на сервере, считает он (doc.rs)
+            if crate::doc::supports(&name) && (headless || !tab_live()) {
+                let r = crate::doc::call(&name, &args).map(|res| Json::obj(vec![("ok", Json::Bool(true)), ("result", res)]));
+                let result = tool_result(&name, r.map_err(|e| format!("{name}: {e}")));
+                return ("200 OK", Json::obj(vec![("jsonrpc", Json::str("2.0")), ("id", id), ("result", result)]).dump());
+            }
+            // команды без вкладки: считает сам сервер (native.rs)
+            if crate::native::is_native(&name) {
+                let r = crate::native::call(&name, &args).map(|res| Json::obj(vec![("ok", Json::Bool(true)), ("result", res)]));
+                let result = tool_result(&name, r.map_err(|e| format!("{name}: {e}")));
+                return ("200 OK", Json::obj(vec![("jsonrpc", Json::str("2.0")), ("id", id), ("result", result)]).dump());
+            }
             // import_3mf, open_project: файл читает сервер (вкладке диск
             // недоступен) и отдаёт вкладке содержимое — тот же разбор, что у Open…
             let args = if name == "import_3mf" || name == "open_project" || name == "trace_reference" || name == "texture_surface" {
@@ -706,10 +774,27 @@ fn tool_result(name: &str, r: Result<Json, String>) -> Json {
 fn read_file_arg(args: &Json, tool: &str) -> Result<Json, String> {
     // картинка: фото-подложка или карта высот текстуры (у обеих путь не обязателен)
     let photo = tool == "trace_reference" || tool == "texture_surface";
+    // фото можно и не давать: команда тогда только правит уже загруженное
+    if photo && args.get("path").and_then(Json::as_str).is_none() {
+        return Ok(args.clone());
+    }
+    let (bytes, name, mime) = read_file(args, tool)?;
+    let mut out = match args {
+        Json::Obj(kv) => kv.iter().filter(|(k, _)| k != "path").cloned().collect::<Vec<_>>(),
+        _ => vec![],
+    };
+    out.push(("data_base64".into(), Json::Str(base64_encode(&bytes))));
+    out.push(("mime".into(), Json::str(mime)));
+    out.push(("name".into(), Json::Str(name)));
+    Ok(Json::Obj(out))
+}
+
+/// Файл команды с диска: байты, имя, тип. Документ без вкладки (doc.rs)
+/// читает им 3MF и .zcad сам
+pub(crate) fn read_file(args: &Json, tool: &str) -> Result<(Vec<u8>, String, &'static str), String> {
+    let photo = tool == "trace_reference" || tool == "texture_surface";
     let raw = match args.get("path").and_then(Json::as_str) {
         Some(p) => p,
-        // фото можно и не давать: команда тогда только правит уже загруженное
-        None if photo => return Ok(args.clone()),
         None => return Err("path is required".into()),
     };
     let mut path = std::path::PathBuf::from(raw);
@@ -732,17 +817,10 @@ fn read_file_arg(args: &Json, tool: &str) -> Result<Json, String> {
         return Err("the file is larger than 64 MB".into());
     }
     let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("file").to_string();
-    let mut out = match args {
-        Json::Obj(kv) => kv.iter().filter(|(k, _)| k != "path").cloned().collect::<Vec<_>>(),
-        _ => vec![],
-    };
-    out.push(("data_base64".into(), Json::Str(base64_encode(&bytes))));
-    out.push(("mime".into(), Json::str(mime)));
-    out.push(("name".into(), Json::Str(name)));
-    Ok(Json::Obj(out))
+    Ok((bytes, name, mime))
 }
 
-fn base64_encode(b: &[u8]) -> String {
+pub(crate) fn base64_encode(b: &[u8]) -> String {
     const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut out = String::with_capacity((b.len() + 2) / 3 * 4);
     for c in b.chunks(3) {
@@ -822,7 +900,7 @@ fn save_export(res: &Json, b64: &str, ext: &str) -> Json {
 }
 
 /// имя файла: буквы, цифры, - и _ (остальное — _), не длиннее 64
-fn safe_file_name(raw: &str) -> String {
+pub(crate) fn safe_file_name(raw: &str) -> String {
     let s: String = raw
         .chars()
         .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
@@ -832,7 +910,7 @@ fn safe_file_name(raw: &str) -> String {
     if s.is_empty() { "zerocad".to_string() } else { s }
 }
 
-fn base64_decode(s: &str) -> Option<Vec<u8>> {
+pub(crate) fn base64_decode(s: &str) -> Option<Vec<u8>> {
     fn val(c: u8) -> Option<u32> {
         match c {
             b'A'..=b'Z' => Some((c - b'A') as u32),
@@ -921,9 +999,10 @@ mod tests {
         assert_eq!((s, b.as_str()), ("202 Accepted", ""));
         let (_, b) = mcp(br#"{"jsonrpc":"2.0","id":"x","method":"nope"}"#);
         assert!(b.contains("-32601"));
-        // без вкладки инструмент отвечает понятной ошибкой, а не зависает
-        let (_, b) = mcp(br#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"get_state","arguments":{}}}"#);
-        assert!(b.contains("\"isError\":true") && b.contains("not open in a browser"));
+        // без вкладки команда, которой нужен редактор, отвечает понятной
+        // ошибкой (и списком того, что работает без него), а не зависает
+        let (_, b) = mcp(br#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"screenshot","arguments":{}}}"#);
+        assert!(b.contains("\"isError\":true") && b.contains("not open in a browser") && b.contains("add_frustum"));
     }
 
     /// Вшитый `web/tools.js` разбирается, и `tools/list` без вкладки не пуст:
@@ -957,7 +1036,9 @@ mod tests {
     #[test]
     fn help_md_lists_every_tool() {
         let help = include_str!("../HELP.md");
-        let Json::Arr(tools) = embedded_tools() else { panic!("tools.js не разобрался") };
+        let Json::Arr(mut tools) = embedded_tools() else { panic!("tools.js не разобрался") };
+        let Json::Arr(native) = crate::native::tools() else { panic!("tools_native.js не разобрался") };
+        tools.extend(native);
         for t in &tools {
             let name = t.get("name").and_then(Json::as_str).unwrap_or("");
             assert!(

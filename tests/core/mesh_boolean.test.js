@@ -77,6 +77,19 @@ test('solids that do not touch: inside, outside, A inside B', () => {
   assert.equal(core.meshBoolean(inner, A, 'subtract').length, 0, 'A inside B, subtract is empty');
 });
 
+// модель из двух тел, резак накрывает второе целиком и не касается первого:
+// раньше «A внутри B» решалось по первой оболочке A — второе тело оставалось
+test('a tool covering a separate body of the model removes it', () => {
+  const two = box(0,0,0,20,20,20).concat(box(40,0,0,60,20,20));
+  const twoRev = box(40,0,0,60,20,20).concat(box(0,0,0,20,20,20));
+  const tool = box(35,-5,-5,65,25,25);
+  for(const [A, name] of [[two, 'first body first'], [twoRev, 'covered body first']]){
+    near(volume(core.meshBoolean(A, tool, 'subtract')), 8000, 1e-6, name + ', subtract');
+    near(volume(core.meshBoolean(A, tool, 'union')), 8000 + 27000, 1e-6, name + ', union');
+    near(volume(core.meshBoolean(A, tool, 'intersect')), 8000, 1e-6, name + ', intersect');
+  }
+});
+
 test('vertices equal by editor key (0.001 mm) but not bit-exact are one point', () => {
   // сетка после прошлых операций сварена по ключу, позиции расходятся на доли
   // микрона: у одного угла куба в разных треугольниках разные копии

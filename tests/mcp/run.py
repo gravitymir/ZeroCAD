@@ -711,6 +711,65 @@ def rotate_body_upside_down():
 
 
 @case
+def rotate_body_into_its_neighbour():
+    # открытый баг «rotate повернул линии, но не сетку, и изменил объём»
+    # (27.11, сцена CLIFFORDS) не воспроизводится: повёрнутое тело, задев
+    # соседнее, сливается с ним булевой — объём меняется ровно на перекрытие,
+    # а сетка повёрнута. Цилиндр стоял рядом с кубом, лёг на бок и вошёл в
+    # куб на 2 мм; линия на цилиндре поехала с ним
+    call('new_shape', {'shape': 'cube', 'size': 20})
+    d = call('add_frustum', {'from': [30, 10, 0], 'to': [30, 10, 24], 'r1': 4, 'r2': 4, 'segments': 24, 'operation': 'add'})
+    v0 = d['volume_mm3']
+    call('draw_line', {'from': [26, 10, 3], 'to': [26, 10, 20]})
+    d = call('transform_body', {'body_point': [30, 10, 24], 'rotate': {'axis': [0, 1, 0], 'angle': 90}})
+    closed(d, 'rotated into the cube')
+    assert d['boolean'] != 'none', 'the rotated body touches the cube - they must merge'
+    near(d['bbox_max'][0], 42, 1e-3, 'the cylinder lies along x now: 30 +- 12')
+    near(d['bbox_max'][2], 20, 1e-3, 'nothing sticks above the cube any more')
+    # перекрытие: 2 мм цилиндра r4 (24 грани) внутри куба
+    lost = v0 - d['volume_mm3']
+    near(lost, 2 * 0.5 * 24 * 16 * math.sin(2 * math.pi / 24), 0.01, 'volume drops by the overlap only')
+    assert d['lines'] == 1, d['lines']
+
+
+@case
+def tool_covering_a_separate_body():
+    # резак накрывает отдельное тело модели целиком и не касается остальных:
+    # раньше булева решала «A внутри B» по первой оболочке модели — отдельное
+    # тело оставалось, sweep_profile отвечал «nothing to cut», цилиндр молча
+    # не вырезал ничего
+    sq = lambda x, lo, hi: [[x, lo, lo], [x, hi, lo], [x, hi, hi], [x, lo, hi]]
+    call('new_shape', {'shape': 'cube', 'size': 20})
+    call('transform_body', {'move': [40, 0, 0], 'copies': 1})
+    d = call('sweep_profile', {'profile': sq(35, -5, 25), 'path': [[35, 10, 10], [65, 10, 10]], 'operation': 'cut'})
+    closed(d, 'second body cut away'); near(d['volume_mm3'], 8000, 1e-3, 'only the first cube is left')
+    near(d['bbox_max'][0], 20, 1e-3, 'the second cube is gone')
+    call('undo')
+    d = call('add_frustum', {'from': [50, 10, -5], 'to': [50, 10, 25], 'r1': 15, 'r2': 15, 'segments': 24, 'operation': 'cut'})
+    near(d['volume_mm3'], 8000, 1e-3, 'a cylinder over the second cube cuts it away too')
+    call('undo')
+    # объединение: тело, накрывшее второй куб, поглощает его
+    d = call('add_frustum', {'from': [50, 10, -5], 'to': [50, 10, 25], 'r1': 15, 'r2': 15, 'segments': 24, 'operation': 'add'})
+    closed(d, 'swallowed'); near(d['volume_mm3'], 8000 + d['solid_volume_mm3'], 0.05, 'the cube inside the cylinder is not counted twice')
+
+
+@case
+def chamfer_on_slanted_roof_edge_has_no_fold():
+    # фаска 1 мм на косом ребре крыши полки «CLIFFORDS BAR» (плоский верх
+    # встречается со скатом ~22.5°) оставляла загиб: у торца фаски, у передней
+    # стенки, две иглы во всё ребро ложились друг на друга. Теперь хвост
+    # скругления чинит загибы, как у обычных булевых. Модель полки в
+    # репозиторий не входит (exports/ в .gitignore) — без неё тест пропускается
+    if not os.path.exists(os.path.join('exports', '2_clifford_shelf.zcad')):
+        print('      (skipped: exports/2_clifford_shelf.zcad is not here)')
+        return
+    for pt in ([46.1, 32, 70], [46.1, 238, 70]):
+        call('open_project', {'path': '2_clifford_shelf.zcad'})
+        d = call('bevel_edges', {'points': [pt], 'size': 1, 'segments': 1})
+        unfolded(d, 'chamfer at %r' % (pt,))
+
+
+@case
 def concave_edge_gets_a_cove():
     # Ctrl+B на внутреннем ребре: не срез, а добавка — выкружка между гранями
     # (как Fillet во Fusion). Площадь добавки на 90° = r² − площадь сектора
@@ -821,6 +880,27 @@ def text_outline_letters_are_closed_on_rounded_plate():
     for what, pt in [('first R', [102.5, 111.5]), ('S', [130.5, 117.5]), ('hole of A', [166.5, 114.5]), ('last R', [174.5, 111.5])]:
         n = call('paint_face', {'point': pt + [1.2], 'normal': [0, 0, 1], 'filament': 3})['faces'][0]['triangles']
         assert n < field / 3, '%s: paint leaked into the plate (%d triangles, plate %d)' % (what, n, field)
+
+
+@case
+def text_outline_letter_i_is_one_face_at_16mm():
+    # та же плитка, текст 16 мм: внутренний угол нижней засечки «I» (конец двух
+    # линий) сваривался чисткой щепок с точкой хорды крышки на стволе в
+    # 0.007 мм и уезжал с линии — засечка выделялась отдельно от ствола.
+    # Сварка микрорёбер теперь держит концы линий (guideLock), как схлопывание
+    call('new_shape', {'shape': 'cube', 'size': 40})
+    R, prof = 4.0, []
+    for cx, cy, a0 in [(209, 104, -90), (209, 119, 0), (4, 119, 90), (4, 104, 180)]:
+        for k in range(9):
+            a = math.radians(a0 + k * 90 / 8)
+            prof.append([round(cx + R * math.cos(a), 4), round(cy + R * math.sin(a), 4), 0])
+    call('sweep_profile', {'profile': prof, 'path': [[106.5, 111.5, 0], [106.5, 111.5, 1.2]]})
+    d = call('add_text', {'center': [106.5, 111.5, 1.2], 'normal': [0, 0, 1], 'text': 'CLIFFORDS BAR', 'height': 16, 'depth': 0})
+    closed(d, 'text outline 16 mm')
+    n = {what: call('paint_face', {'point': pt + [1.2], 'normal': [0, 0, 1], 'filament': 3})['faces'][0]['triangles']
+         for what, pt in [('stem', [51.64, 111.5]), ('bottom serif', [49.0, 104.5]), ('top serif', [54.0, 118.5]), ('plate', [5, 111.5])]}
+    assert n['stem'] == n['bottom serif'] == n['top serif'], 'the I is cut into pieces: %r' % n
+    assert n['stem'] < n['plate'] / 3, 'paint leaked into the plate: %r' % n
 
 
 @case

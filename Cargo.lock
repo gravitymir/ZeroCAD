@@ -712,8 +712,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "zc_core"
+version = "0.1.0"
+
+[[package]]
 name = "zerocad"
 version = "0.1.0"
 dependencies = [
  "csgrs",
+ "zc_core",
 ]

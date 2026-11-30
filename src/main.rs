@@ -14,7 +14,10 @@
 //!                               ремонт сетки и врезка линий, за переключателем GEOM_RUST
 //!   GET /api/wheel.stl?...   -> бинарный STL с параметрами из query
 //!   POST /mcp                -> MCP для AI-агента (agent.rs); команды исполняет
-//!                               открытая вкладка: GET /agent/events (SSE),
+//!                               открытая вкладка (mesh_check, mesh_repair,
+//!                               mesh_boolean — сам сервер, ядром на Rust; без
+//!                               вкладки часть команд считает документ doc.rs,
+//!                               ?headless=1 — всегда он): GET /agent/events (SSE),
 //!                               POST /agent/hello, /agent/result, /agent/lead,
 //!                               /agent/ack (команду получила), /agent/bye
 //!   GET  /api/role           -> "test" у тестового сервера (ZEROCAD_TEST=1), иначе "main"
@@ -24,9 +27,30 @@
 //! Параметры query: dia, thk, shaft, n, depth, mouth (дефолты — в geometry.rs).
 
 mod agent;
+mod bevel;
+mod bevel_edges;
+mod bsp;
 mod csg;
+mod doc;
+mod edgemove;
+mod edges;
+mod export;
+mod face;
 mod geometry;
+mod inflate;
+mod jsnum;
+mod native;
+mod paint;
+mod pattern;
+mod shell;
+mod sketch;
+mod solids;
 mod stl;
+mod text;
+mod textsurf;
+mod texture;
+mod threemf;
+mod xform;
 
 use geometry::WheelParams;
 use std::io::{BufRead, BufReader, Write};
@@ -39,6 +63,8 @@ const GEOM_WORKER_JS: &str = include_str!("../web/geom-worker.js");
 /// Схема команд для агента: тот же файл, что грузит вкладка. Сервер разбирает
 /// его в `agent::embedded_tools()`, чтобы отвечать на `tools/list` без вкладки.
 pub const TOOLS_JS: &str = include_str!("../web/tools.js");
+/// Команды без вкладки — считает сам сервер ядром на Rust (native.rs)
+pub const TOOLS_NATIVE_JS: &str = include_str!("../web/tools_native.js");
 const THREE_JS: &str = include_str!("../web/vendor/three.min.js");
 const MANIFOLD_JS: &str = include_str!("../web/vendor/manifold.js");
 const MANIFOLD_WASM: &[u8] = include_bytes!("../web/vendor/manifold.wasm");
@@ -75,6 +101,26 @@ fn session_load() {
             *SESSION.lock().unwrap() = Some(Session { seq: 1, tab: String::new(), data });
         }
     }
+}
+
+/// сеанс для документа без вкладки (doc.rs): версия и проект
+pub fn session_snapshot() -> (u64, Option<Vec<u8>>) {
+    let s = SESSION.lock().unwrap();
+    match s.as_ref() {
+        Some(x) => (x.seq, Some(x.data.clone())),
+        None => (0, None),
+    }
+}
+
+/// записать проект в сеанс от имени `tab` (документ — "server"); вкладки
+/// подхватят его по номеру версии. Ответ — новая версия
+pub fn session_put(tab: &str, data: Vec<u8>) -> u64 {
+    let mut s = SESSION.lock().unwrap();
+    let seq = s.as_ref().map_or(0, |x| x.seq) + 1;
+    let _ = std::fs::create_dir_all("exports");
+    let _ = std::fs::write(session_file(), &data);
+    *s = Some(Session { seq, tab: tab.to_string(), data });
+    seq
 }
 
 fn session_route(stream: &mut TcpStream, post: bool, query: &str, body: Vec<u8>) {
@@ -201,7 +247,10 @@ fn handle(stream: TcpStream) {
         }
         "/mcp" => {
             if request_line.starts_with("POST ") {
-                let (status, json) = agent::mcp(&body);
+                // ?headless=1 — команду считает документ на сервере, даже
+                // если вкладка открыта (сверка «вкладка = сервер»)
+                let headless = query.split('&').any(|kv| kv == "headless=1");
+                let (status, json) = agent::mcp_with(&body, headless);
                 // charset обязателен не по RFC 8259 (JSON и так UTF-8), а ради
                 // наивных клиентов: без него PowerShell 5.1 читал ответ как
                 // latin-1 и показывал «â» вместо «−» прямо в описаниях команд

@@ -1,0 +1,715 @@
+"""Сверка «вкладка = сервер»: одна и та же цепочка команд считается вкладкой
+(/mcp) и документом на сервере без вкладки (/mcp?headless=1, src/doc.rs);
+ответы и STL должны совпасть до байта.
+
+Вкладка должна считать булевы движком exact (как сервер: Manifold на сервере
+нет) — в консоли вкладки: zc.boolEngine('exact'). Иначе скрипт остановится.
+Только на тестовом сервере:
+
+    python tests/mcp/headless_parity.py [--url http://127.0.0.1:9012/mcp]
+"""
+import base64
+import json
+import sys
+import time
+import urllib.request
+
+URL = 'http://127.0.0.1:9012/mcp'
+if '--url' in sys.argv:
+    URL = sys.argv[sys.argv.index('--url') + 1]
+
+
+def call(tool, args, headless):
+    body = {'jsonrpc': '2.0', 'id': 1, 'method': 'tools/call', 'params': {'name': tool, 'arguments': args}}
+    req = urllib.request.Request(URL + ('?headless=1' if headless else ''), json.dumps(body).encode(),
+                                 {'Content-Type': 'application/json'})
+    r = json.load(urllib.request.urlopen(req, timeout=300))['result']
+    text = r['content'][0]['text']
+    if r.get('isError'):
+        return {'error': text}
+    return json.loads(text)
+
+
+def stl_of(headless, name):
+    """export_stl: сервер пишет файл в exports/ — берём байты оттуда"""
+    r = call('export_stl', {'name': name}, headless)
+    if 'path' not in r:
+        sys.exit('export_stl %s (%s): %s' % (name, 'server' if headless else 'tab', json.dumps(r)[:400]))
+    return open(r['path'], 'rb').read(), r
+
+
+def tidy(tool, r):
+    """export_3mf: внутри — время сохранения; сравниваем саму модель 3MF.
+    Замеры: без номеров (см. цепочку замеров)"""
+    if tool == 'save_file' and r.get('path', '').endswith('.zcad'):
+        # в проекте — время сохранения и подложка Trace (у вкладки — объект)
+        return {k: v for k, v in r.items() if k != 'bytes'}
+    if tool in ('export_3mf', 'save_file') and r.get('path', '').endswith('.3mf'):
+        import zipfile
+        with zipfile.ZipFile(r['path']) as z:
+            xml = z.read('3D/3dmodel.model').decode()
+        return {'model_3mf': xml, 'painted': xml.count('paint_color=')}
+    if tool in ('export_glb', 'save_file') and r.get('path', '').lower().endswith(('.glb', '.obj', '.step')):
+        # сам файл, а не путь: GLB, OBJ, STEP — байт в байт (у STEP без
+        # строки FILE_NAME — в ней время записи)
+        import hashlib
+        data = open(r['path'], 'rb').read()
+        if r['path'].lower().endswith('.step'):
+            data = chr(10).encode().join(l for l in data.split(chr(10).encode()) if not l.startswith(b'FILE_NAME('))
+        return dict(r, path=None, sha1=hashlib.sha1(data).hexdigest())
+    if tool == 'get_measurements' and 'measurements' in r:
+        return {'measurements': [{k: v for k, v in m.items() if k != 'id'} for m in r['measurements']]}
+    return r
+
+
+def foreign_3mf(path):
+    """чужой 3MF (как из слайсера): сжатый, в сантиметрах, деталь — составной
+    объект со сдвигом и масштабом, координаты с лишними знаками"""
+    import zipfile
+    v = [(0, 0, 0), (1, 0, 0), (1, 1, 0), (0, 1, 0), (0, 0, 1), (1, 0, 1), (1, 1, 1), (0, 1, 1)]
+    t = [(0, 2, 1), (0, 3, 2), (4, 5, 6), (4, 6, 7), (0, 1, 5), (0, 5, 4), (1, 2, 6), (1, 6, 5), (2, 3, 7), (2, 7, 6), (3, 0, 4), (3, 4, 7)]
+    xml = ['<?xml version="1.0" encoding="UTF-8"?>',
+           '<model unit="centimeter" xmlns="http://schemas.microsoft.com/3dmanufacturing/core/2015/02"><resources>',
+           '<object id="1" type="model"><mesh><vertices>']
+    xml += ['<vertex x="%s" y="%s" z="%s"/>' % (x * 1.33333337, y * 2.2222221, z * 0.7777777) for x, y, z in v]
+    xml += ['</vertices><triangles>'] + ['<triangle v1="%d" v2="%d" v3="%d"/>' % f for f in t]
+    xml += ['</triangles></mesh></object>',
+            '<object id="2" type="model"><components><component objectid="1" transform="1.5 0 0 0 1.5 0 0 0 1.5 0.12345 -0.5 0"/></components></object>',
+            '</resources><build><item objectid="2" transform="1 0 0 0 1 0 0 0 1 1 1 0"/></build></model>']
+    with zipfile.ZipFile(path, 'w', zipfile.ZIP_DEFLATED) as z:
+        z.writestr('[Content_Types].xml', '<?xml version="1.0" encoding="UTF-8"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="model" ContentType="application/vnd.ms-package.3dmanufacturing-3dmodel+xml"/></Types>')
+        z.writestr('_rels/.rels', '<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Target="/3D/3dmodel.model" Id="rel0" Type="http://schemas.microsoft.com/3dmanufacturing/2013/01/3dmodel"/></Relationships>')
+        z.writestr('3D/3dmodel.model', chr(10).join(xml))
+
+
+foreign_3mf('exports/parity_foreign.3mf')
+
+
+def open_3mf(path):
+    """открытая сетка: куб 40 мм без верхней грани (у точной булевой вход
+    должен быть замкнут — здесь она отказывает, и считает запасной BSP)"""
+    import zipfile
+    v = [(0, 0, 0), (1, 0, 0), (1, 1, 0), (0, 1, 0), (0, 0, 1), (1, 0, 1), (1, 1, 1), (0, 1, 1)]
+    t = [(0, 2, 1), (0, 3, 2), (0, 1, 5), (0, 5, 4), (1, 2, 6), (1, 6, 5), (2, 3, 7), (2, 7, 6), (3, 0, 4), (3, 4, 7)]
+    xml = ['<?xml version="1.0" encoding="UTF-8"?>',
+           '<model unit="millimeter" xmlns="http://schemas.microsoft.com/3dmanufacturing/core/2015/02"><resources>',
+           '<object id="1" type="model"><mesh><vertices>']
+    xml += ['<vertex x="%d" y="%d" z="%d"/>' % (x * 40, y * 40, z * 40) for x, y, z in v]
+    xml += ['</vertices><triangles>'] + ['<triangle v1="%d" v2="%d" v3="%d"/>' % f for f in t]
+    xml += ['</triangles></mesh></object></resources><build><item objectid="1"/></build></model>']
+    with zipfile.ZipFile(path, 'w', zipfile.ZIP_DEFLATED) as z:
+        z.writestr('[Content_Types].xml', '<?xml version="1.0" encoding="UTF-8"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="model" ContentType="application/vnd.ms-package.3dmanufacturing-3dmodel+xml"/></Types>')
+        z.writestr('_rels/.rels', '<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Target="/3D/3dmodel.model" Id="rel0" Type="http://schemas.microsoft.com/3dmanufacturing/2013/01/3dmodel"/></Relationships>')
+        z.writestr('3D/3dmodel.model', chr(10).join(xml))
+
+
+open_3mf('exports/parity_open_box.3mf')
+
+
+def clean_zcad(path):
+    """проект без имён деталей и хотспотов: new_shape их не сбрасывает (ни
+    вкладка, ни документ), и цепочка имён начинает с него, а не с остатков"""
+    import base64, struct
+    v = [(0, 0, 0), (1, 0, 0), (1, 1, 0), (0, 1, 0), (0, 0, 1), (1, 0, 1), (1, 1, 1), (0, 1, 1)]
+    t = [(0, 2, 1), (0, 3, 2), (4, 5, 6), (4, 6, 7), (0, 1, 5), (0, 5, 4), (1, 2, 6), (1, 6, 5), (2, 3, 7), (2, 7, 6), (3, 0, 4), (3, 4, 7)]
+    f = [c * 10.0 for tri in t for i in tri for c in v[i]]
+    mesh = base64.b64encode(struct.pack('<%df' % len(f), *f)).decode()
+    json.dump({'format': 'zerocad', 'version': 1, 'shape': 'cube', 'mesh': mesh, 'parts': [], 'hotspots': []},
+              open(path, 'w'))
+
+
+clean_zcad('exports/parity_clean.zcad')
+
+
+def session_seq():
+    try:
+        line = urllib.request.urlopen(URL.replace('/mcp', '/api/session?seq=1'), timeout=60).read().decode()
+        return line.split(' ')[0]
+    except Exception:
+        return ''
+
+
+def hard_of(headless, seq0=None):
+    """жёсткие рёбра и эскизы проекта из общего сеанса (вкладка пишет с
+    округлением до 6 знаков и досылает сеанс с задержкой): ждём, пока номер
+    сеанса сменится с seq0 и затихнет на 1 с"""
+    if not headless:
+        t0, last, still = time.time(), session_seq(), time.time()
+        while time.time() - t0 < 15:
+            time.sleep(0.25)
+            cur = session_seq()
+            if cur != last:
+                last, still = cur, time.time()
+            elif cur != seq0 and time.time() - still > 1.0:
+                break
+    req = urllib.request.Request(URL.replace('/mcp', '/api/session'))
+    d = json.load(urllib.request.urlopen(req, timeout=60))
+    d = d.get('project', d) if isinstance(d, dict) else {}
+    def r6(v):
+        if isinstance(v, float):
+            return round(v, 6)
+        if isinstance(v, list):
+            return [r6(x) for x in v]
+        if isinstance(v, dict):
+            return {k: r6(x) for k, x in v.items()}
+        return v
+    return ([[round(x, 6) for x in h['a'] + h['b']] for h in (d.get('hard') or [])], d.get('sketches') or [],
+            r6(d.get('surfs') or []), r6(d.get('paints') or []))
+
+
+# цепочки: каждая начинается с new_shape
+CHAINS = [
+    [('new_shape', {'shape': 'cube', 'size': 20}),
+     ('add_frustum', {'from': [10, 10, -5], 'to': [10, 10, 25], 'r1': 6, 'r2': 6, 'segments': 24, 'operation': 'cut'}),
+     ('add_frustum', {'from': [2, 3, 4], 'to': [18, 15, 22], 'r1': 4, 'r2': 7, 'segments': 16, 'operation': 'join'}),
+     ('get_state', {}), ('undo', {}), ('get_state', {}),
+     ('add_frustum', {'from': [10, 10, 20], 'to': [10, 10, 28], 'r1': 5, 'r2': 2, 'segments': 12})],
+    [('new_shape', {'shape': 'cube', 'size': 33.5}),
+     ('add_frustum', {'from': [0, 0, 0], 'to': [34, 34, 34], 'r1': 3, 'r2': 3, 'segments': 48, 'operation': 'cut'}),
+     ('add_frustum', {'from': [17, -5, 17], 'to': [17, 40, 17], 'r1': 8, 'r2': 8, 'segments': 32, 'operation': 'intersect'}),
+     ('add_frustum', {'from': [17, 17, 30], 'to': [17, 17, 50], 'r1': 0, 'r2': 6, 'segments': 7, 'operation': 'join'})],
+    [('new_shape', {'shape': 'cube'}),
+     ('add_frustum', {'from': [20, 20, 0], 'to': [20, 20, 40], 'r1': 25, 'r2': 25, 'segments': 64, 'operation': 'new'}),
+     ('add_frustum', {'from': [20, 20, -1], 'to': [20, 20, 41], 'r1': 10, 'r2': 10, 'segments': 40, 'operation': 'cut'}),
+     ('add_frustum', {'from': [20, 20, 40], 'to': [20, 20, 40], 'r1': 1, 'r2': 1}),           # ошибка: концы совпали
+     ('add_frustum', {'from': [0, 0, 0], 'to': [1, 1, 1], 'r1': 0, 'r2': 0}),                  # ошибка: радиусы
+     ('undo', {}), ('undo', {}), ('undo', {})],                                                  # третий — ошибка
+    # формы new_shape: размеры на краях ползунка (дробный, больше предела,
+    # отрицательный, строкой), высота цилиндра с шагом 0.5, булевы на них
+    [('new_shape', {'shape': 'sphere', 'size': 37.4}),
+     ('add_frustum', {'from': [18, 18, -5], 'to': [18, 18, 45], 'r1': 6, 'r2': 6, 'segments': 20, 'operation': 'cut'}),
+     ('new_shape', {'shape': 'pyramid', 'size': 500}),
+     ('add_frustum', {'from': [80, 80, 0], 'to': [80, 80, 170], 'r1': 30, 'r2': 10, 'segments': 36, 'operation': 'intersect'}),
+     ('new_shape', {'shape': 'cylinder', 'size': 62, 'height': 17.3}),
+     ('add_frustum', {'from': [31, 31, 17], 'to': [31, 31, 30], 'r1': 12, 'r2': 12, 'segments': 24}),
+     ('new_shape', {'shape': 'cylinder', 'size': -3, 'height': 0.6}),
+     ('new_shape', {'shape': 'cylinder', 'size': '12.5'}),
+     ('get_state', {})],
+    [('new_shape', {'shape': 'gear'}),
+     ('add_frustum', {'from': [0, 0, -1], 'to': [0, 0, 12], 'r1': 20, 'r2': 20, 'segments': 30, 'operation': 'cut'}),
+     ('new_shape', {'shape': 'gear', 'size': 60}),
+     ('add_frustum', {'from': [25, 0, 5.5], 'to': [40, 0, 5.5], 'r1': 3, 'r2': 3, 'segments': 16, 'operation': 'cut'}),
+     ('new_shape', {'shape': 'torus'}),                                                          # ошибка: нет такой формы
+     ('new_shape', {'shape': 'sphere'})],
+    # тела из профилей и отверстия
+    [('new_shape', {'shape': 'cube', 'size': 40}),
+     ('add_revolve', {'base': [20, 20, 40], 'profile': [[0, 0], [8, 0], [10, 5], [6, 12], [0, 14]], 'segments': 40}),
+     ('add_revolve', {'base': [-5, 20, 20], 'axis': [1, 0, 0], 'profile': [[0, 0], [6, 0], [6, 50], [0, 50]], 'segments': 24, 'operation': 'cut'}),
+     ('add_revolve', {'profile': [[0, 0], [5, 0], [0, 0.00001], [0, 3]]}),                        # ошибка: вдоль оси
+     ('add_revolve', {'profile': [[1, 0], [5, 0], [0, 3]]}),                                       # ошибка: не на оси
+     ('add_hole', {'point': [10, 10, 40], 'normal': [0, 0, 1], 'diameter': 6, 'depth': 10}),
+     ('add_hole', {'point': [30, 10, 40], 'diameter': 4, 'type': 'counterbore', 'head_diameter': 8, 'head_depth': 3, 'through': True}),
+     ('add_hole', {'point': [10, 30, 40], 'diameter': 5, 'type': 'countersink', 'head_diameter': 10, 'angle': 90, 'depth': 12, 'tip': True, 'segments': 20}),
+     ('add_hole', {'point': [0, 20, 20], 'normal': [-1, 0, 0], 'diameter': 3, 'depth': 5}),
+     ('add_hole', {'point': [100, 100, 100], 'diameter': 3, 'depth': 5}),                           # ошибка: нет грани
+     ('get_history', {})],
+    [('new_shape', {'shape': 'cube', 'size': 40}),
+     ('add_sweep', {'path': [[-5, 20, 20], [10, 20, 30], [30, 20, 30], [45, 25, 20]], 'radius': [3, 4, 4, 2], 'segments': 16, 'operation': 'cut'}),
+     ('add_sweep', {'path': [[20, -5, 10], [20, 45, 10]], 'radius': 3, 'side_radius': 6, 'side': [1, 0, 0], 'operation': 'cut'}),
+     ('add_sweep', {'path': [[0, 0, 40], [40, 40, 40]], 'radius': 0}),                              # ошибка: радиус
+     ('loft_profiles', {'profile_a': [[10, 10, 40], [30, 10, 40], [30, 30, 40], [10, 30, 40]],
+                        'profile_b': [[20, 15, 55], [25, 25, 55], [15, 25, 55]]}),
+     ('loft_profiles', {'profile_a': [[15, 15, -1], [25, 15, -1], [25, 25, -1], [15, 25, -1]],
+                        'profile_b': [[20, 20, 20], [24, 20, 20], [22, 24, 20]], 'operation': 'cut'}),
+     ('revolve_profile', {'profile': [[50, 20, 0], [60, 20, 0], [60, 20, 10], [50, 20, 10]], 'axis_point': [20, 20, 0],
+                          'axis_direction': [0, 0, 1], 'angle': 270, 'segments': 36}),
+     ('revolve_profile', {'profile': [[20, 20, 41], [20, 20, 48], [26, 20, 44]], 'axis_point': [20, 20, 0],
+                          'axis_direction': [0, 0, 1], 'angle': -90}),
+     ('sweep_profile', {'profile': [[-2, 18, 18], [-2, 22, 18], [-2, 22, 22], [-2, 18, 22]],
+                        'path': [[-2, 20, 20], [20, 20, 20], [20, 20, 45]], 'operation': 'cut'}),
+     ('sweep_profile', {'profile': [[20, -4, 5], [20, -2, 5], [20, -2, 8], [20, -4, 8]],
+                        'path': [[-3, -3, 6], [43, -3, 6], [43, 43, 6], [-3, 43, 6]], 'closed': True}),
+     ('revolve_profile', {'profile': [[0, 0, 0], [1, 0, 0], [1, 0, 1]], 'axis_point': [0, 0, 0], 'axis_direction': [0, 0, 1],
+                          'operation': 'cut'}),                                                       # крошечный вырез у угла (−0.5 мм³)
+     ('get_history', {})],
+    # преобразования тела, укладка на стол, срез
+    [('new_shape', {'shape': 'cube', 'size': 20}),
+     ('transform_body', {'move': [25, 0, 0], 'copies': 2}),                                         # копии врозь — без булевой
+     ('transform_body', {'body_point': [10, 10, 20], 'move': [10, 0, 0], 'copies': 1}),            # касаются — объединение
+     ('mirror_body', {'body_point': [10, 10, 20], 'plane_point': [0, 0, 0], 'plane_normal': [1, 0, 0]}),
+     ('transform_body', {'body_point': [60, 10, 20], 'scale': 0.5}),
+     ('transform_body', {'body_point': [60, 10, 10], 'rotate': {'axis': [0, 0, 1], 'angle': 30}}),
+     ('pattern_body', {'body_point': [-10, 10, 20], 'count': 5, 'axis_point': [-40, 10, 0], 'angle': 120}),
+     ('transform_body', {'move': [1, 0, 0], 'scale': 2}),                                          # ошибка: и то и другое
+     ('transform_body', {'move': [1, 0, 0], 'copies': 200}),                                       # ошибка: копий много
+     ('lay_flat', {'point': [10, 0, 10], 'normal': [0, -1, 0]}),
+     ('lay_flat', {'point': [10, 10, 0], 'normal': [0, 0, -1]}),                                   # ошибка: грань ушла при укладке
+     ('cut_plane', {'point': [0, 0, 12], 'normal': [0, 0, 1]}),
+     ('cut_plane', {'point': [0, 0, 500], 'normal': [0, 0, 1]}),                                   # ошибка: мимо тела
+     ('undo', {}), ('get_history', {})],
+    # pattern у команд-тел
+    [('new_shape', {'shape': 'cylinder', 'size': 40, 'height': 10}),
+     ('add_hole', {'point': [32, 20, 10], 'normal': [0, 0, 1], 'diameter': 3, 'depth': 5, 'pattern': {'count': 6, 'axis_point': [20, 20, 0]}}),
+     ('add_frustum', {'from': [38, 20, 4], 'to': [46, 20, 4], 'r1': 2, 'r2': 1, 'segments': 12,
+                      'pattern': {'count': 4.6, 'axis_point': [20, 20, 0], 'angle': 90}}),
+     ('add_revolve', {'base': [20, 5, 10.5], 'axis': [0, 0, -1], 'profile': [[0, 0], [2, 0], [0, 3]], 'segments': 12, 'operation': 'cut',
+                      'pattern': {'count': 3, 'axis_point': [20, 20, 0], 'axis': [0, 0, 1]}}),
+     ('add_frustum', {'from': [0, 0, 0], 'to': [0, 0, 5], 'r1': 1, 'r2': 1, 'pattern': {'count': 1, 'axis_point': [0, 0, 0]}}),   # ошибка
+     ('get_state', {'pattern': {'count': 3, 'axis_point': [0, 0, 0]}}),                            # ошибка: не поддерживает
+     ('cut_plane', {'point': [20, 20, 6], 'normal': [0.3, 0, 1]})],
+    # эскиз: линии, круги, кривые, изгиб; линии едут с телом и при срезе
+    [('new_shape', {'shape': 'cube', 'size': 40}),
+     ('draw_line', {'from': [5, 5, 40], 'to': [35, 35, 40]}),
+     ('draw_line', {'from': [20, 20, 40], 'to': [38, 38, 40]}),                                   # часть ложится на прежнюю
+     ('draw_line', {'from': [0, 0, 50], 'to': [10, 0, 50]}),                                      # в воздухе
+     ('draw_line', {'from': [1, 1, 40], 'to': [1.02, 1, 40]}),                                    # короче 0.05 мм
+     ('draw_circle', {'center': [12, 28, 40], 'normal': [0, 0, 1], 'radius': 6}),
+     ('draw_circle', {'center': [0, 20, 20], 'normal': [-1, 0, 0], 'radius': 5.55555, 'segments': 12}),
+     ('draw_curve', {'points': [[5, 32, 40], [15, 37, 40], [25, 31, 40], [35, 36, 40]]}),
+     ('draw_curve', {'points': [[28, 6, 40], [36, 6, 40], [36, 14, 40]], 'closed': True, 'smooth': False}),
+     ('draw_curve', {'points': [[40, 5, 35], [40, 20, 30], [40, 35, 35]], 'tension': 0.5, 'tolerance': 0.01}),
+     ('bend_line', {'point': [20, 20, 40], 'through': [14, 26, 40]}),
+     ('bend_line', {'point': [3, 3, 3], 'through': [4, 4, 4]}),                                   # ошибка: нет линии
+     ('get_state', {}),
+     ('transform_body', {'move': [50, 0, 0], 'copies': 1}),
+     ('mirror_body', {'body_point': [70, 20, 40], 'plane_point': [100, 0, 0], 'plane_normal': [1, 0, 0], 'mode': 'flip'}),
+     ('lay_flat', {'point': [0, 20, 20], 'normal': [-1, 0, 0]}),
+     ('cut_plane', {'point': [0, 0, 25], 'normal': [0, 0, 1]}),
+     ('undo', {}), ('get_history', {})],
+    # выдавливание грани: подъём, карман (быстрый и булевой), насквозь, области
+    # линий, бессмысленные операции, End size
+    [('new_shape', {'shape': 'cube', 'size': 40}),
+     ('extrude_face', {'point': [20, 20, 40], 'distance': 5}),
+     ('draw_circle', {'center': [12, 12, 45], 'normal': [0, 0, 1], 'radius': 5}),
+     ('extrude_face', {'point': [12, 12, 45], 'distance': -4}),
+     ('draw_line', {'from': [25, 0, 45], 'to': [25, 40, 45]}),
+     ('extrude_face', {'point': [32, 20, 45], 'distance': 3.33}),
+     ('extrude_face', {'point': [32, 20, 48.3], 'distance': -10}),
+     ('extrude_face', {'point': [20, 35, 45], 'distance': -3, 'operation': 'join'}),   # ошибка: добавить нечего
+     ('extrude_face', {'point': [20, 35, 45], 'distance': 3, 'operation': 'cut'}),     # ошибка: резать нечего
+     ('extrude_face', {'point': [0, 20, 20], 'normal': [-1, 0, 0], 'distance': 4, 'end_scale': 0.5}),
+     ('extrude_face', {'point': [20, 0, 20], 'normal': [0, -1, 0], 'distance': -3, 'end_scale': 0.7}),
+     ('extrude_face', {'point': [20, 20, 90], 'distance': 3}),                          # ошибка: нет грани
+     ('extrude_face', {'point': [20, 35, 45], 'distance': 0.01}),                       # ошибка: расстояние
+     ('extrude_face', {'point': [20, 35, 45], 'distance': 2, 'end_scale': 9}),          # ошибка: end_scale
+     ('extrude_face', {'point': [40, 20, 20], 'normal': [1, 0, 0], 'distance': -0.05}),
+     ('undo', {}), ('get_history', {})],
+    # подъём сквозь чужое тело (союз), карман у стенки, цилиндр и шестерня
+    # (запасной BSP — в цепочке с открытой коробкой ниже)
+    [('new_shape', {'shape': 'cube', 'size': 30}),
+     ('add_frustum', {'from': [15, 15, 30], 'to': [15, 15, 40], 'r1': 4, 'r2': 4}),
+     ('extrude_face', {'point': [5, 5, 30], 'distance': 4}),
+     ('extrude_face', {'point': [15, 15, 40], 'distance': -20}),
+     ('new_shape', {'shape': 'cylinder', 'size': 30, 'height': 10}),
+     ('extrude_face', {'point': [15, 15, 10], 'distance': 7.5}),
+     ('extrude_face', {'point': [15, 15, 0], 'normal': [0, 0, -1], 'distance': -3}),
+     ('new_shape', {'shape': 'gear'}),
+     ('get_state', {})],
+    # сквозной вырез: булевой, запасной хирургией, ошибки
+    [('new_shape', {'shape': 'cube', 'size': 40}),
+     ('draw_circle', {'center': [12, 12, 40], 'normal': [0, 0, 1], 'radius': 5}),
+     ('cut_through', {'point': [12, 12, 40]}),
+     ('draw_circle', {'center': [28, 28, 40], 'normal': [0, 0, 1], 'radius': 6}),
+     ('extrude_face', {'point': [28, 28, 40], 'distance': -4}),
+     ('cut_through', {'point': [28, 28, 36]}),
+     ('draw_line', {'from': [10, 0, 10], 'to': [30, 0, 10]}),
+     ('draw_line', {'from': [30, 0, 10], 'to': [30, 0, 30]}),
+     ('draw_line', {'from': [30, 0, 30], 'to': [10, 0, 30]}),
+     ('draw_line', {'from': [10, 0, 30], 'to': [10, 0, 10]}),
+     ('cut_through', {'point': [20, 0, 20], 'normal': [0, -1, 0]}),
+     ('cut_through', {'point': [20, 20, 90]}),                                          # ошибка: нет грани
+     ('cut_through', {'point': [35, 5, 40]}),                                           # вся крышка
+     ('undo', {}), ('get_history', {})],
+    [('new_shape', {'shape': 'cylinder', 'size': 30, 'height': 10}),
+     ('draw_circle', {'center': [15, 15, 10], 'normal': [0, 0, 1], 'radius': 4, 'segments': 24}),
+     ('cut_through', {'point': [15, 15, 10]}),
+     ('cut_through', {'point': [15, 15, 0], 'normal': [0, 0, -1]}),
+     ('get_state', {})],
+    # точная булева отказывает — запасная хирургия (контур в обратную грань)
+    [('new_shape', {'shape': 'cube', 'size': 40}),
+     ('extrude_face', {'point': [20, 20, 40], 'distance': 5}),
+     ('draw_circle', {'center': [12, 12, 45], 'normal': [0, 0, 1], 'radius': 5}),
+     ('extrude_face', {'point': [12, 12, 45], 'distance': -4}),
+     ('draw_line', {'from': [25, 0, 45], 'to': [25, 40, 45]}),
+     ('extrude_face', {'point': [32, 20, 45], 'distance': 3.33}),
+     ('extrude_face', {'point': [32, 20, 48.3], 'distance': -10}),
+     ('cut_through', {'point': [12, 12, 41]}),
+     ('undo', {}), ('get_history', {})],
+    # жёсткие рёбра пологих изломов (markNewFoldEdges): конус-вырез ~25°,
+    # пологий цилиндр по ребру крышки, затем перенос с копией
+    [('new_shape', {'shape': 'cube', 'size': 40}),
+     ('add_frustum', {'from': [20, 20, 41], 'to': [20, 20, 33], 'r1': 17, 'r2': 0, 'segments': 24, 'operation': 'cut'}),
+     ('add_frustum', {'from': [-5, 46, 46], 'to': [45, 46, 46], 'r1': 12, 'r2': 12, 'segments': 64, 'operation': 'cut'}),
+     ('transform_body', {'move': [50, 0, 0], 'copies': 1})],
+    # плоский текст: контур, выдавленный, вдавленный, диагонали (мостики),
+    # ошибки; затем выдавливание области буквы
+    [('new_shape', {'shape': 'cube', 'size': 60}),
+     ('add_text', {'text': 'Ab-1', 'center': [30, 30, 60], 'normal': [0, 0, 1], 'height': 10}),
+     ('add_text', {'text': 'XZ', 'center': [30, 0, 30], 'normal': [0, -1, 0], 'height': 12, 'depth': 1.5}),
+     ('add_text', {'text': 'KV.', 'center': [60, 30, 30], 'normal': [1, 0, 0], 'height': 8, 'depth': -1}),
+     ('add_text', {'text': 'O', 'center': [30, 45, 60], 'normal': [0, 0, 1], 'height': 7.77, 'depth': -2.04}),
+     ('add_text', {'text': '   ', 'center': [30, 30, 60], 'normal': [0, 0, 1]}),               # ошибка: нечего печатать
+     ('add_text', {'text': 'A{nope}', 'center': [30, 30, 60], 'normal': [0, 0, 1]}),           # ошибка: нет знака
+     ('add_text', {'text': 'A', 'center': [30, 30, 90], 'normal': [0, 0, 1]}),                 # ошибка: нет грани
+     ('add_text', {'text': 'A', 'center': [30, 30, 60], 'normal': [0, 0, 1], 'rotate': 15}),   # ошибка: rotate
+     ('add_text', {'text': '{spiral}', 'center': [30, 30, 60], 'normal': [0, 0, 1]}),          # ошибка: знак без глубины
+     ('get_state', {}), ('undo', {}), ('get_history', {})],
+    # знаки на плоской грани
+    [('new_shape', {'shape': 'cube', 'size': 60}),
+     ('add_text', {'text': '{triskele}', 'center': [30, 30, 60], 'normal': [0, 0, 1], 'height': 20, 'depth': 1}),
+     ('add_text', {'text': 'A{spiral}B', 'center': [30, 0, 30], 'normal': [0, -1, 0], 'height': 10, 'depth': -1}),
+     ('add_text', {'text': '{swirl}', 'center': [60, 30, 30], 'normal': [1, 0, 0], 'height': 16, 'depth': 0.6}),
+     ('get_state', {})],
+    # текст по цилиндру и проекцией: выпуклый, вдавленный, контуром, поворот, ошибки
+    [('new_shape', {'shape': 'cylinder', 'size': 40, 'height': 30}),
+     ('add_text', {'text': 'WRAP', 'center': [20, 0, 15], 'normal': [0, -1, 0], 'height': 6, 'depth': 0.8,
+                   'wrap': {'axis_point': [20, 20, 0], 'axis': [0, 0, 1]}}),
+     ('add_text', {'text': 'IN', 'center': [40, 20, 15], 'normal': [1, 0, 0], 'height': 6, 'depth': -0.6,
+                   'wrap': {'axis_point': [20, 20, 0]}}),
+     ('add_text', {'text': 'OK', 'center': [0, 20, 15], 'normal': [-1, 0, 0], 'height': 5, 'wrap': {'axis_point': [20, 20, 0]}}),
+     ('add_text', {'text': 'TOP', 'center': [20, 20, 35], 'normal': [0, 0, 1], 'height': 6, 'depth': 0.7, 'project': True, 'rotate': 30}),
+     ('add_text', {'text': 'P', 'center': [12, 20, 35], 'normal': [0, 0, 1], 'height': 4, 'project': True}),
+     ('add_text', {'text': 'TOO LONG A LINE', 'center': [20, 0, 15], 'normal': [0, -1, 0], 'height': 8, 'depth': 1,
+                   'wrap': {'axis_point': [20, 20, 0]}}),                                        # ошибка: длиннее полуокружности
+     ('add_text', {'text': 'X', 'center': [20, 0, 15], 'normal': [0, 0, 1], 'depth': 1, 'wrap': {'axis_point': [20, 20, 0]}}),  # ошибка
+     ('add_text', {'text': 'X', 'center': [20, 0, 15], 'normal': [0, -1, 0], 'depth': 1, 'wrap': 5}),          # ошибка
+     ('add_text', {'text': 'WIDE TEXT', 'center': [20, 20, 35], 'normal': [0, 0, 1], 'height': 12, 'depth': 1, 'project': True}),  # мимо
+     ('add_text', {'text': '{spiral}', 'center': [20, 20, 35], 'normal': [0, 0, 1], 'project': True}),        # ошибка: знак без глубины
+     ('add_text', {'text': 'X', 'center': [20, 0, 15], 'normal': [0, -1, 0], 'depth': 1, 'wrap': {'axis_point': [20, 20, 0]}, 'project': True}),
+     ('get_state', {}), ('undo', {}), ('get_history', {})],
+    # extrude_text: буква эскиза проекцией, вся строка по цилиндру, ошибки
+    [('new_shape', {'shape': 'cylinder', 'size': 40, 'height': 30}),
+     ('extrude_text', {'point': [20, 20, 30], 'distance': 1}),                                     # ошибка: эскизов нет
+     ('add_text', {'text': 'OK', 'center': [0, 20, 15], 'normal': [-1, 0, 0], 'height': 5, 'wrap': {'axis_point': [20, 20, 0]}}),
+     ('add_text', {'text': 'PH', 'center': [12, 20, 35], 'normal': [0, 0, 1], 'height': 4, 'project': True}),
+     ('extrude_text', {'point': [10.72, 20, 30], 'distance': 0.8}),
+     ('extrude_text', {'point': [0, 20, 15], 'distance': -0.5, 'whole': True}),
+     ('extrude_text', {'point': [20, 20, 0], 'distance': 1}),                                      # ошибка: не на букве
+     ('extrude_text', {'point': [10.72, 20, 30], 'distance': 0.01}),                               # ошибка: расстояние
+     ('get_state', {}), ('get_history', {})],
+    # фаска и скругление контура грани: хирургией, края отверстий булевой, ошибки
+    [('new_shape', {'shape': 'cube', 'size': 40}),
+     ('bevel_outline', {'point': [20, 20, 40], 'size': 2}),
+     ('bevel_outline', {'point': [20, 20, 0], 'normal': [0, 0, -1], 'size': 3, 'segments': 6}),
+     ('add_hole', {'point': [20, 20, 40], 'diameter': 10, 'through': True}),
+     ('bevel_outline', {'point': [10, 10, 40], 'size': 1, 'outlines': 'holes'}),
+     ('bevel_outline', {'point': [10, 10, 0], 'normal': [0, 0, -1], 'size': 1.2, 'segments': 4, 'outlines': 'holes'}),
+     ('bevel_outline', {'point': [0, 20, 20], 'normal': [-1, 0, 0], 'size': 25}),                  # ошибка: размер
+     ('bevel_outline', {'point': [0, 20, 20], 'normal': [-1, 0, 0], 'size': 0.05}),                # ошибка
+     ('bevel_outline', {'point': [0, 20, 20], 'normal': [-1, 0, 0], 'size': 1, 'outlines': 'x'}),  # ошибка
+     ('bevel_outline', {'point': [0, 20, 20], 'normal': [-1, 0, 0], 'size': 1, 'outlines': 'holes'}),  # ошибка: нет отверстий
+     ('get_state', {}), ('undo', {}), ('get_history', {})],
+    [('new_shape', {'shape': 'cylinder', 'size': 30, 'height': 12}),
+     ('bevel_outline', {'point': [15, 15, 12], 'size': 1.5, 'segments': 5}),
+     ('new_shape', {'shape': 'gear'}),
+     ('bevel_outline', {'point': [0, 30, 11], 'size': 0.6}),
+     ('get_state', {})],
+    # фаска и скругление рёбер: одно ребро, ребро у фаски, вершина шариком, ошибки
+    [('new_shape', {'shape': 'cube', 'size': 40}),
+     ('bevel_edges', {'points': [[20, 0, 40]], 'size': 3, 'segments': 1}),
+     ('bevel_edges', {'points': [[40, 20, 40]], 'size': 2, 'segments': 6}),
+     ('bevel_edges', {'vertices': [[0, 40, 0]], 'size': 4, 'segments': 5}),
+     ('bevel_edges', {'points': [[40, 40, 20]], 'size': 30}),                                        # ошибка: не помещается
+     ('bevel_edges', {'points': [[20, 20, 20]], 'size': 1}),                                         # ошибка: нет ребра
+     ('bevel_edges', {'points': [[40, 0, 0]], 'size': 1}),                                           # ошибка: угол
+     ('bevel_edges', {'size': 1}),                                                                    # ошибка
+     ('get_state', {}), ('undo', {}), ('get_history', {})],
+    # вогнутое ребро (ступенька) — выкружка добавляет материал; два ребра разом.
+    # Фаски верха ступеньки после выкружки ([40, 20, 50], [30, 0, 50]) точная
+    # булева не берёт — обе стороны считают запасной BSP (roundOnPage)
+    [('new_shape', {'shape': 'cube', 'size': 40}),
+     ('draw_line', {'from': [20, 0, 40], 'to': [20, 40, 40]}),
+     ('extrude_face', {'point': [30, 20, 40], 'distance': 10}),
+     ('bevel_edges', {'points': [[20, 20, 40]], 'size': 2, 'segments': 4}),
+     ('bevel_edges', {'points': [[0, 20, 0], [20, 0, 0]], 'size': 2.5, 'segments': 3}),
+     ('bevel_edges', {'points': [[40, 20, 50]], 'size': 2, 'segments': 3}),
+     ('bevel_edges', {'points': [[30, 0, 50]], 'size': 1.5, 'segments': 2}),
+     ('get_state', {})],
+    # оболочка: закрытая, с открытой гранью, с отверстием, цилиндр, ошибки
+    [('new_shape', {'shape': 'cube', 'size': 40}),
+     ('shell_body', {'thickness': 2, 'open_faces': [{'point': [20, 20, 40]}]}),
+     ('undo', {}),
+     ('add_hole', {'point': [20, 20, 40], 'diameter': 12, 'depth': 15}),
+     ('shell_body', {'thickness': 1.5, 'open_faces': [{'point': [5, 5, 40], 'normal': [0, 0, 1]}, {'point': [0, 20, 20]}]}),
+     ('shell_body', {'thickness': 0.05}),                                                       # ошибка
+     ('shell_body', {'thickness': 1, 'open_faces': [{'point': [20, 20, 90]}]}),                 # ошибка: нет грани
+     ('new_shape', {'shape': 'cube', 'size': 20}),
+     ('shell_body', {'thickness': 12}),                                                         # ошибка: толще половины
+     ('shell_body', {'thickness': 3}),
+     ('new_shape', {'shape': 'cylinder', 'size': 30, 'height': 20}),
+     ('shell_body', {'thickness': 2, 'open_faces': [{'point': [15, 15, 20]}]}),
+     ('get_state', {}), ('get_history', {})],
+    # сдвиг линии и ребра: V-канавка через всю грань, наружу, торцы Straight, ошибки;
+    # undo после move_edge держит историю (раньше сворачивал её в base)
+    [('new_shape', {'shape': 'cube', 'size': 40}),
+     ('draw_line', {'from': [0, 20, 40], 'to': [40, 20, 40]}),
+     ('move_edge', {'point': [20, 20, 40], 'distance': -3}),
+     ('draw_line', {'from': [20, 0, 10], 'to': [20, 0, 30]}),
+     ('move_edge', {'point': [20, 0, 20], 'distance': 2}),
+     ('draw_line', {'from': [10, 40, 10], 'to': [30, 40, 10]}),
+     ('move_edge', {'point': [20, 40, 10], 'distance': -1.5, 'end': 'straight'}),
+     ('move_edge', {'point': [40, 30, 0], 'distance': -1}),
+     ('move_edge', {'point': [20, 20, 20], 'distance': 1}),                                 # ошибка: нет линии
+     ('move_edge', {'point': [20, 20, 40], 'distance': 0.01}),                              # ошибка
+     ('move_edge', {'point': [0, 10, 40], 'distance': 1, 'end': 'x'}),                      # ошибка
+     ('get_state', {}), ('undo', {}), ('get_history', {}), ('undo', {}), ('get_history', {})],
+    # замеры: цвета по кругу, удаление по цвету (англ. и рус.), все разом.
+    # Номера замеров (id) не сравниваются: вкладка ведёт счётчик в памяти
+    # между прогонами, документ — от наибольшего номера в сеансе
+    [('new_shape', {'shape': 'cube', 'size': 40}),
+     ('clear_measurements', {}),
+     ('add_measurement', {'a': [0, 0, 0], 'b': [40, 0, 40]}),
+     ('add_measurement', {'a': [0.1234567, 1, 2], 'b': [3, 4.0000004, 5]}),
+     ('add_measurement', {'a': [0, 0, 0]}),                                                    # ошибка
+     ('add_measurement', {'a': [1, 2, 3], 'b': [1, 2, 3]}),
+     ('get_measurements', {}),
+     ('clear_measurements', {'which': 'red'}),
+     ('add_measurement', {'a': [5, 5, 5], 'b': [6, 7, 8]}),
+     ('clear_measurements', {'which': 'зелёный'}),
+     ('clear_measurements', {'which': 'nothing'}),
+     ('get_measurements', {}),
+     ('clear_measurements', {'which': 'all'}),
+     ('get_measurements', {})],
+    # покраска: грань, грани списком, грань, разрезанная линией, грань после
+    # выдавливания (находится лучом), скругление целиком, снятие, ошибки, 3MF
+    [('new_shape', {'shape': 'cube', 'size': 40}),
+     ('paint_face', {'point': [20, 20, 40], 'filament': 2}),
+     ('paint_face', {'faces': [{'point': [0, 20, 20]}, {'point': [20, 0, 20], 'normal': [0, -1, 0]}], 'filament': 3}),
+     ('draw_line', {'from': [40, 0, 20], 'to': [40, 40, 20]}),
+     ('paint_face', {'point': [40, 20, 30], 'filament': 4.4}),
+     ('extrude_face', {'point': [20, 20, 40], 'distance': 5}),
+     ('get_paints', {}),
+     ('paint_face', {'point': [0, 20, 20], 'filament': 1}),
+     ('paint_face', {'point': [20, 20, 20], 'filament': 2}),                                   # ошибка: нет грани
+     ('paint_face', {'point': [20, 20, 45], 'filament': 9}),                                   # ошибка
+     ('paint_face', {'filament': 2}),                                                          # ошибка
+     ('paint_face', {'faces': [], 'filament': 2}),                                             # ошибка
+     ('export_3mf', {'name': 'parity_paint'}),
+     ('undo', {}),
+     ('get_paints', {}),
+     ('new_shape', {'shape': 'cube', 'size': 40}),
+     ('bevel_edges', {'points': [[20, 0, 40]], 'size': 3, 'segments': 4}),
+     ('paint_face', {'point': [20, 0.8786797, 39.1213203], 'normal': [0, -0.7071068, 0.7071068], 'filament': 5}),
+     ('paint_face', {'point': [20, 20, 40], 'filament': 6}),
+     ('get_paints', {}),
+     ('export_3mf', {'name': 'parity_paint2'}),
+     ('get_state', {}), ('get_history', {})],
+    # правка истории: размер отверстия, убранный ключ (шаг failed), снова
+    # годный, удаление шага, отмена всей пересборки, шаг 0 (дальше грань
+    # отверстия пропала — failed), ошибки
+    [('new_shape', {'shape': 'cube', 'size': 40}),
+     ('add_hole', {'point': [20, 20, 40], 'diameter': 12, 'depth': 15}),
+     ('extrude_face', {'point': [40, 20, 20], 'distance': 5}),
+     ('draw_line', {'from': [0, 0, 20], 'to': [0, 40, 20]}),
+     ('bevel_edges', {'points': [[20, 0, 0]], 'size': 2, 'segments': 3}),
+     ('edit_step', {'index': 1, 'args': {'diameter': 8}}),
+     ('get_state', {}),
+     ('edit_step', {'index': 2, 'args': {'distance': None}}),
+     ('edit_step', {'index': 2, 'args': {'distance': 3, 'end_scale': 0.9}}),
+     ('delete_step', {'index': 3}),
+     ('get_state', {}),
+     ('undo', {}),
+     ('get_history', {}),
+     ('edit_step', {'index': 0, 'args': {'size': 30}}),
+     ('edit_step', {'index': 99, 'args': {'size': 30}}),                                       # ошибка
+     ('edit_step', {'index': 1, 'args': [1]}),                                                  # ошибка
+     ('delete_step', {'index': 0}),                                                             # ошибка
+     ('delete_step', {'index': -1}),                                                            # ошибка
+     ('get_state', {}), ('get_history', {})],
+    # поворот тела в соседнее: цилиндр рядом с кубом ложится на бок и входит
+    # в куб на 2 мм — объединение, объём меньше ровно на перекрытие; линия
+    # на цилиндре едет с ним (баг «rotate повернул линии, но не сетку»)
+    [('new_shape', {'shape': 'cube', 'size': 20}),
+     ('add_frustum', {'from': [30, 10, 0], 'to': [30, 10, 24], 'r1': 4, 'r2': 4, 'segments': 24, 'operation': 'add'}),
+     ('draw_line', {'from': [26, 10, 3], 'to': [26, 10, 20]}),
+     ('transform_body', {'body_point': [30, 10, 24], 'rotate': {'axis': [0, 1, 0], 'angle': 90}}),
+     ('transform_body', {'body_point': [42, 10, 12], 'rotate': {'axis': [1, 0, 0], 'angle': 45}, 'copies': 1}),
+     ('get_state', {}), ('get_history', {})],
+    # резак накрывает отдельное тело модели целиком: вырез, затем объединение,
+    # которое поглощает тело (раньше булева смотрела только первую оболочку)
+    [('new_shape', {'shape': 'cube', 'size': 20}),
+     ('transform_body', {'move': [40, 0, 0], 'copies': 1}),
+     ('sweep_profile', {'profile': [[35, -5, -5], [35, 25, -5], [35, 25, 25], [35, -5, 25]], 'path': [[35, 10, 10], [65, 10, 10]], 'operation': 'cut'}),
+     ('undo', {}),
+     ('add_frustum', {'from': [50, 10, -5], 'to': [50, 10, 25], 'r1': 15, 'r2': 15, 'segments': 24, 'operation': 'add'}),
+     ('add_frustum', {'from': [-10, 10, 10], 'to': [-5, 10, 10], 'r1': 3, 'r2': 3, 'segments': 12, 'operation': 'cut'}),  # ошибка: мимо
+     ('get_state', {}), ('get_history', {})],
+    # открытие файлов: свой проект с историей, замерами и краской — обратно
+    # через open_project и import_3mf (правка шага после открытия, отмены нет),
+    # чужой 3MF — только сетка (отмена вернёт прежнюю), ошибки путей
+    [('new_shape', {'shape': 'cube', 'size': 40}),
+     ('add_hole', {'point': [20, 20, 40], 'diameter': 10, 'depth': 12}),
+     ('draw_line', {'from': [0, 0, 20], 'to': [0, 40, 20]}),
+     ('add_measurement', {'a': [0, 0, 0], 'b': [40, 40, 40]}),
+     ('paint_face', {'point': [20, 0, 20], 'filament': 3}),
+     ('save_file', {'format': 'zcad', 'name': 'parity_open'}),
+     ('save_file', {'format': '3mf', 'name': 'parity_open'}),
+     ('new_shape', {'shape': 'sphere', 'size': 30}),
+     ('open_project', {'path': 'parity_open.zcad'}),
+     ('get_history', {}), ('get_measurements', {}), ('get_paints', {}),
+     ('undo', {}),                                                                              # ошибка: отмены нет
+     ('edit_step', {'index': 1, 'args': {'diameter': 6}}),
+     ('get_state', {}),
+     ('new_shape', {'shape': 'cylinder', 'size': 20, 'height': 10}),
+     ('import_3mf', {'path': 'parity_open.3mf'}),
+     ('get_history', {}), ('get_paints', {}),
+     ('import_3mf', {'path': 'parity_foreign.3mf'}),
+     ('get_history', {}), ('get_measurements', {}),
+     ('add_hole', {'point': [21.2345, 21.6667, 11.667], 'diameter': 4, 'depth': 3}),
+     ('undo', {}), ('undo', {}),
+     ('get_state', {}),
+     ('open_project', {'path': 'no_such_file.zcad'}),                                            # ошибка
+     ('open_project', {'path': 'parity_open.3mf'}),                                              # ошибка
+     ('import_3mf', {'path': 'parity_open.zcad'}),                                               # ошибка
+     ('clear_measurements', {}),  # замер проекта перешёл бы в прогон сервера (new_shape их не трогает)
+     ('get_state', {}), ('get_history', {})],
+    # покраска и скругления едут вместе с телом: перенос копией, зеркало,
+    # поворот, неравномерный масштаб (скругление уже не цилиндр — пропадает),
+    # равномерный (радиус растёт)
+    [('new_shape', {'shape': 'cube', 'size': 40}),
+     ('bevel_edges', {'points': [[20, 0, 40]], 'size': 3, 'segments': 4}),
+     ('paint_face', {'point': [20, 1.3654953, 39.4465779], 'normal': [0, -0.5555702, 0.8314696], 'filament': 5}),
+     ('paint_face', {'point': [20, 20, 40], 'filament': 6}),
+     ('paint_face', {'point': [0, 20, 20], 'filament': 3}),
+     ('transform_body', {'move': [60, 0, 0], 'copies': 1}),
+     ('get_paints', {}),
+     ('mirror_body', {'body_point': [80, 20, 40], 'plane_point': [0, -10, 0], 'plane_normal': [0, 1, 0], 'mode': 'join'}),
+     ('get_paints', {}),
+     ('transform_body', {'body_point': [20, 20, 40], 'rotate': {'axis': [0, 0, 1], 'angle': 90}}),
+     ('get_paints', {}),
+     ('transform_body', {'body_point': [80, 20, 40], 'scale': [1, 1, 1.5]}),
+     ('transform_body', {'body_point': [80, -40, 40], 'scale': 0.5}),
+     ('get_paints', {}),
+     ('undo', {}),
+     ('get_paints', {}),
+     ('export_3mf', {'name': 'parity_paint_move'}),
+     ('get_state', {}), ('get_history', {})],
+    # запасной BSP: в модели открытая сетка (коробка без крышки) — точная
+    # булева не берёт ничего. Карман и подъём на цилиндре рядом, вдавленный
+    # текст на стенке коробки и на цилиндре, фаска дна коробки; выдавливание
+    # стенки коробки BSP ломает — откат с ошибкой
+    [('new_shape', {'shape': 'cube', 'size': 10}),
+     ('import_3mf', {'path': 'parity_open_box.3mf'}),
+     ('extrude_face', {'point': [40, 20, 20], 'distance': -5}),                                # ошибка: BSP ломает
+     ('add_frustum', {'from': [80, 20, 0], 'to': [80, 20, 20], 'r1': 10, 'r2': 10, 'segments': 24, 'operation': 'add'}),
+     ('extrude_face', {'point': [80, 20, 20], 'distance': -3}),
+     ('extrude_face', {'point': [80, 20, 17], 'distance': 6}),
+     ('add_text', {'text': 'AB', 'center': [20, 0, 20], 'normal': [0, -1, 0], 'height': 8, 'depth': -1}),
+     ('add_text', {'text': 'C', 'center': [80, 20, 23], 'normal': [0, 0, 1], 'height': 6, 'depth': -0.6}),
+     ('bevel_edges', {'points': [[20, 0, 0]], 'size': 2, 'segments': 3}),
+     ('undo', {}),
+     ('save_file', {'format': 'step', 'name': 'parity_open'}),                                  # ошибка: не замкнуто
+     ('get_state', {}), ('get_history', {})],
+    # экспорт GLB, OBJ, STEP и имена деталей (узлы GLB): куб и цилиндр рядом,
+    # скругление, капот, колесо, хотспот, ошибки имени и точки
+    [('open_project', {'path': 'parity_clean.zcad'}),
+     ('new_shape', {'shape': 'cube', 'size': 40}),
+     ('bevel_edges', {'points': [[20, 0, 40]], 'size': 3, 'segments': 4}),
+     ('add_frustum', {'from': [70, 20, 0], 'to': [70, 20, 12.5], 'r1': 12, 'r2': 12, 'segments': 32, 'operation': 'add'}),
+     ('export_glb', {}),
+     ('name_part', {'name': 'hood', 'point': [20, 20, 41]}),
+     ('name_part', {'name': 'wheel-fl', 'point': [70, 20, 13]}),
+     ('name_part', {'name': 'hotspot-engine', 'point': [20.123, 20, 55.5]}),
+     ('name_part', {'name': 'hood', 'point': [5, 5, 40]}),
+     ('name_part', {'name': 'spoiler', 'point': [20, 20, 41]}),                               # ошибка: имя
+     ('name_part', {'name': 'roof', 'point': [20, 20, 90]}),                                   # ошибка: далеко
+     ('export_glb', {'name': 'parity_car'}),
+     ('save_file', {'format': 'glb', 'name': 'parity_car'}),
+     ('save_file', {'format': 'obj', 'name': 'parity_car'}),
+     ('save_file', {'format': 'step', 'name': 'parity_car'}),
+     ('save_file', {'format': '.STEP'}),
+     ('save_file', {'format': 'dxf'}),                                                         # ошибка
+     ('get_state', {}), ('get_history', {})],
+    # узоры на гранях куба: соты, рельеф сот (seed), вдавленный меандр, вихри
+    # с поворотом, накатка; ошибки полосы и вида
+    [
+     ('new_shape', {"shape": "cube", "size": 40}),
+     ('add_pattern', {"kind": "honeycomb", "center": [20, 20, 40], "normal": [0, 0, 1], "length": 30, "height": 20, "cell": 6, "line": 1, "depth": 0.6}),
+     ('add_pattern', {"kind": "honeycomb_relief", "center": [40, 20, 20], "normal": [1, 0, 0], "length": 30, "height": 25, "cell": 8, "line": 1, "depth": 0.8, "seed": 7}),
+     ('add_pattern', {"kind": "meander", "center": [20, 0, 20], "normal": [0, -1, 0], "length": 34, "height": 14, "cell": 1.5, "line": 0.8, "depth": -0.6}),
+     ('add_pattern', {"kind": "symbol", "symbol": "swirl", "spin": "random", "center": [0, 20, 20], "normal": [-1, 0, 0], "length": 30, "height": 30, "cell": 9, "line": 0.8, "depth": 0.5}),
+     ('add_pattern', {"kind": "knurl", "center": [20, 40, 20], "normal": [0, 1, 0], "length": 30, "height": 20, "cell": 3, "depth": 0.5}),
+     ('add_pattern', {"kind": "honeycomb", "center": [20, 20, 40], "normal": [0, 0, 1], "length": 1, "height": 20, "cell": 6, "line": 1, "depth": 0.6}),
+     ('add_pattern', {"kind": "zigzag", "center": [20, 20, 40], "normal": [0, 0, 1], "length": 30, "height": 20, "cell": 6, "line": 1, "depth": 0.6}),
+     ('get_state', {}),
+     ('get_history', {})],
+    # узоры на цилиндре: прямая накатка обёрткой, кольцо сот без шва,
+    # трискель проекцией на торец с отверстием (onto_point, обход дыры), соты
+    # ячейками с поворотом; ошибки: длиннее окружности, кольцо без wrap
+    [
+     ('new_shape', {"shape": "cylinder", "size": 40, "height": 30}),
+     ('add_pattern', {"kind": "knurl", "style": "straight", "angle": 20, "center": [40, 20, 8], "normal": [1, 0, 0], "wrap": {"axis_point": [20, 20, 0]}, "length": 40, "height": 10, "cell": 3, "depth": 0.5}),
+     ('add_pattern', {"kind": "honeycomb", "ring": True, "center": [40, 20, 22], "normal": [1, 0, 0], "wrap": {"axis_point": [20, 20, 0], "axis": [0, 0, 1]}, "height": 10, "cell": 5, "line": 0.8, "depth": -0.5}),
+     ('add_hole', {"point": [20, 20, 30], "diameter": 8, "depth": 10}),
+     ('add_pattern', {"kind": "triskele", "turns": 1.5, "center": [20, 20, 40], "normal": [0, 0, 1], "project": True, "onto_point": [30, 20, 30], "skip_missing": True, "length": 30, "height": 30, "cell": 10, "line": 0.8, "depth": -0.4}),
+     ('add_pattern', {"kind": "honeycomb", "fill": "cells", "center": [20, 8, 40], "normal": [0, 0, 1], "project": True, "rotate": 15, "length": 26, "height": 8, "cell": 4, "line": 0.8, "depth": 0.4}),
+     ('add_pattern', {"kind": "honeycomb", "center": [40, 20, 15], "normal": [1, 0, 0], "wrap": {"axis_point": [20, 20, 0]}, "length": 200, "height": 10, "cell": 5, "line": 0.8, "depth": 0.5}),
+     ('add_pattern', {"kind": "honeycomb", "ring": True, "center": [40, 20, 15], "normal": [1, 0, 0], "height": 10, "cell": 5, "line": 0.8, "depth": 0.5}),
+     ('get_state', {}),
+     ('get_history', {}),
+    ],
+    # текстура по поверхности: все шесть процедурных текстур, проекции
+    # triplanar / cubic / planar, область под точкой, маска низа, поворот,
+    # сдвиг, инверсия, симметрия, без перехода; ошибки
+    [
+     ('new_shape', {"shape": "cube", "size": 30}),
+     ('texture_surface', {"texture": "voronoi", "depth": 0.4, "resolution": 1.2, "size": 5}),
+     ('undo', {}),
+     ('texture_surface', {"texture": "noise", "depth": -0.3, "resolution": 1.5, "projection": "cubic", "seed": 3, "mask_bottom_deg": 30}),
+     ('undo', {}),
+     ('texture_surface', {"texture": "hex", "depth": 0.5, "resolution": 1, "point": [15, 15, 30], "rotation": 20, "offset_u": 0.3, "transition": 2}),
+     ('texture_surface', {"texture": "brick", "depth": -0.4, "resolution": 1.5, "projection": "planar_xz", "point": [15, 0, 15], "size_u": 8, "size_v": 4, "invert": True}),
+     ('texture_surface', {"texture": "knurl", "depth": 0.3, "resolution": 1.5, "projection": "planar_yz", "point": [30, 15, 15], "symmetric": True, "transition": 0}),
+     ('texture_surface', {"texture": "wood", "depth": 0.3, "resolution": 2, "point": [0, 15, 15], "seed": 5}),
+     ('texture_surface', {"texture": "marble", "depth": 0.3}),
+     ('texture_surface', {"texture": "noise", "depth": 0}),
+     ('texture_surface', {"texture": "noise", "depth": 0.3, "resolution": 0.05}),
+     ('texture_surface', {"texture": "noise", "depth": 0.3, "mask_bottom_deg": 180}),
+     ('texture_surface', {"texture": "noise", "depth": 0.3, "resolution": 0.2, "max_triangles": 1000}),
+     ('get_history', {})],
+    # текстура на цилиндре (cylindrical, маски верха и низа) и шаре (spherical)
+    [
+     ('new_shape', {"shape": "cylinder", "size": 30, "height": 20}),
+     ('texture_surface', {"texture": "knurl", "depth": 0.4, "resolution": 1, "projection": "cylindrical", "mask_top_deg": 45, "mask_bottom_deg": 45, "size": 4}),
+     ('new_shape', {"shape": "sphere", "size": 30}),
+     ('texture_surface', {"texture": "voronoi", "depth": -0.5, "resolution": 1.5, "projection": "spherical", "size": 6, "seed": 2}),
+     ('get_state', {}),
+     ('get_history', {})],
+]
+
+fails = 0
+compared = 0
+# сначала все цепочки во вкладке, потом все на сервере: документ пишет общий
+# сеанс, и вкладка, подхватив его посреди своей цепочки, сбросила бы модель и
+# стек отмены (так и было, пока прогоны чередовались)
+outs = {False: [], True: []}
+for headless in (False, True):
+    if headless:
+        # вкладка досылает свой сеанс с задержкой 0.6 с — документ подхватил бы
+        # его посреди своей цепочки (для него это правка пользователя)
+        time.sleep(3)
+    # замеры живут поверх new_shape: оставшиеся от прошлой работы сбили бы
+    # счёт удалённых в цепочке замеров
+    call('clear_measurements', {}, headless)
+    for k, chain in enumerate(CHAINS):
+        seq0 = session_seq()
+        rs = []
+        for tool, args in chain:
+            r = call(tool, args, headless)
+            if not headless and r.get('boolean') == 'manifold':
+                sys.exit('the tab computes booleans with Manifold — run zc.boolEngine("exact") in its console first')
+            rs.append(tidy(tool, r))
+        stl, _ = stl_of(headless, 'parity_%d_%s' % (k, 'srv' if headless else 'tab'))
+        outs[headless].append((rs, stl, call('get_history', {}, headless), hard_of(headless, seq0)))
+for k, chain in enumerate(CHAINS):
+    (ra, sa, ha, ea), (rb, sb, hb, eb) = outs[False][k], outs[True][k]
+    compared += 1
+    if ea != eb:
+        fails += 1
+        print('chain %d: hard edges, sketches, surfs or paints differ:' % k, json.dumps(ea)[:300], json.dumps(eb)[:300])
+    for i, (x, y) in enumerate(zip(ra, rb)):
+        compared += 1
+        if x != y:
+            fails += 1
+            print('chain %d step %d %s:\n  tab    %s\n  server %s' % (k, i, chain[i][0], json.dumps(x)[:400], json.dumps(y)[:400]))
+    compared += 1
+    if sa != sb:
+        fails += 1
+        print('chain %d: STL differs (%d vs %d bytes)' % (k, len(sa), len(sb)))
+    compared += 1
+    if ha != hb:
+        fails += 1
+        print('chain %d: history differs:\n  tab    %s\n  server %s' % (k, json.dumps(ha)[:600], json.dumps(hb)[:600]))
+    print('chain %d: %d steps, STL %d bytes, %s, hard edges %d, sketches %d, surfs %d, paints %d' % (k, len(chain), len(sa), 'same' if sa == sb else 'DIFFERENT', len(ea[0]), len(ea[1]), len(ea[2]), len(ea[3])))
+print('%d comparisons, %d differ' % (compared, fails))
+sys.exit(1 if fails else 0)

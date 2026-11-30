@@ -6326,6 +6326,7 @@ const bevelTool = {
   // строятся здесь, булевы и ремонт — bevelRoundCore в фоновом потоке (нет
   // потока — на странице); точная булева отказала — прежний путь с BSP
   async roundOn(base, edgesIn, size, segs){
+    const snap0 = this.snap;
     const conc = [], conv = [];
     edgesIn.forEach((ed, i) => (ed.concave ? conc : conv).push(i));
     const idx = edgesIn.map((_, i) => i);
@@ -6351,6 +6352,12 @@ const bevelTool = {
         r = m.ret.needPage ? {needPage: true} : {arr: m.arr, broken: m.ret.broken, order: m.ret.order, engine: m.engine};
       }catch(err){ if(!err.workerDown) throw err; }
     }
+    // ответ потока пришёл, а инструмент уже закрыт (команда агента вернула
+    // снимок и ответила) или открыт заново — сетку не трогаем. Раньше
+    // поздний ответ подбора размера (findWorkingSize → preview) писал фаску
+    // в модель уже после ответа агенту, а следующая булева падала с «the
+    // model changed while the boolean was computing»
+    if(this.snap !== snap0 || activeTool !== this) return {broken: 'stale', edges: edgesIn};
     if(!r) r = bevelRoundCore(base, tools, ctools, orders);
     if(r.needPage) return this.roundOnPage(base, edgesIn, size, segs);
     if(r.arr !== mesh.geometry.attributes.position.array) setMeshFromArray(r.arr);
@@ -7479,8 +7486,15 @@ async function placeTextAt(P, n){
         return {pos0, arr: m.arr};
       }catch(err){ if(!err.workerDown) throw err; }
     }
-    textCarveCore(segs); // нет потока — на странице
-    return {pos0, arr: mesh.geometry.attributes.position.array};
+    // нет потока — на странице, но как поток: на копии, а модель остаётся
+    // прежней до применения ответа. Иначе live(pos0) видел чужую сетку, и
+    // выдавленный текст тихо отменялся («text could not be placed here»);
+    // копия — потому что ремонт на JS правит массив и на месте
+    setMeshFromArray(pos0.slice());
+    textCarveCore(segs);
+    const arr = mesh.geometry.attributes.position.array;
+    setMeshFromArray(pos0);
+    return {pos0, arr};
   };
   const snap = takeSnapshot();
   pushHistory(snap);
@@ -11457,21 +11471,56 @@ function snapFromJSON(o){
     guides: o.guides.map(g => ({a: zcVV(g.a), b: zcVV(g.b), noExt: g.noExt, curve: g.curve})),
     hard: o.hard.map(h => ({a: zcVV(h.a), b: zcVV(h.b)})), sketches: o.sketches, paints: o.paints || []};
 }
+// История шагов на каждом шаге отмены (zcHistAt) живёт в памяти, ключ —
+// объект снимка; после перезагрузки снимки новые, и отмена дальше
+// перезагрузки сворачивала историю в base. Поэтому она едет вместе со
+// стеком: у каждого снимка — его история (base-снимки — общей таблицей,
+// без повторов), запись годна, только если вершины «после того шага»
+// совпадают со следующим снимком (у верхнего — с моделью)
+const zcArrEq = (a, b) => { if(!a || !b || a.length !== b.length) return false; for(let i=0;i<a.length;i++) if(a[i] !== b[i]) return false; return true; };
+function undoHistJSON(js){
+  if(typeof zcHistAt === 'undefined') return null;
+  const idx = new Map(), snaps = [];
+  const sref = s => { if(!idx.has(s)){ idx.set(s, snaps.length); snaps.push(js(s)); } return idx.get(s); };
+  const pos = mesh.geometry.attributes.position.array;
+  const of = (rec, after) => !rec || !zcArrEq(rec.fp.arr, after) ? null
+    : rec.hist.map(s => s.command === 'base' ? {command: 'base', note: s.note, snap: sref(s.snap)} : s);
+  const at = undoStack.map((s, i) => of(zcHistAt.get(s), i + 1 < undoStack.length ? undoStack[i + 1].pos : pos));
+  const empty = of(zcHistAtEmpty, undoStack.length ? undoStack[0].pos : pos);
+  return {at, empty, snaps};
+}
 function undoSave(){
   try{
     if(!HAS_SERVER || !mesh) return;
     const memo = new Map(), js = s => { if(!memo.has(s)) memo.set(s, snapToJSON(s)); return memo.get(s); };
     const u = undoStack.slice(), r = redoStack.slice();
+    let h = undoHistJSON(js);
     for(;;){
+      const hist = !h ? '' : ',"hist":{"at":' + JSON.stringify(h.at.slice(undoStack.length - u.length)) +
+        ',"empty":' + JSON.stringify(u.length === undoStack.length ? h.empty : null) + ',"snaps":[' + h.snaps.join(',') + ']}';
       const data = '{"seq":' + sessionSeq + ',"tab":' + JSON.stringify(SESSION_TAB) +
-        ',"undo":[' + u.map(js).join(',') + '],"redo":[' + r.map(js).join(',') + ']}';
+        ',"undo":[' + u.map(js).join(',') + '],"redo":[' + r.map(js).join(',') + ']' + hist + '}';
       try{ sessionStorage.setItem(UNDO_KEY, data); return; }
       catch(e){
+        if(h){ h = null; continue; } // не влезло — сначала без истории шагов
         if(!u.length && !r.length){ sessionStorage.removeItem(UNDO_KEY); return; }
         if(r.length && r.length >= u.length) r.shift(); else u.shift(); // старые — первыми
       }
     }
   }catch(_){}
+}
+// история на каждом шаге восстановленного стека (см. undoHistJSON)
+function undoHistRestore(h){
+  if(!h || typeof zcHistAt === 'undefined') return;
+  const snaps = h.snaps.map(snapFromJSON), pos = mesh.geometry.attributes.position.array;
+  const rec = (list, top, n, after) => ({
+    hist: list.map(s => s.command === 'base' ? {command: 'base', note: s.note, snap: snaps[s.snap]} : s),
+    fp: {arr: after.slice(), top, n}});
+  undoStack.forEach((s, i) => {
+    const list = h.at[i];
+    if(list) zcHistAt.set(s, rec(list, s, i + 1, i + 1 < undoStack.length ? undoStack[i + 1].pos : pos));
+  });
+  if(h.empty) zcHistAtEmpty = rec(h.empty, null, 0, undoStack.length ? undoStack[0].pos : pos);
 }
 function undoRestore(seq, tab){
   try{
@@ -11482,6 +11531,7 @@ function undoRestore(seq, tab){
     if(!(tab === d.tab || seq === d.seq)) return false; // сеанс менял кто-то другой
     undoStack = d.undo.map(snapFromJSON); redoStack = d.redo.map(snapFromJSON);
     modified = undoStack.length > 0; s_mod.textContent = modified ? 'yes' : 'no';
+    try{ undoHistRestore(d.hist); }catch(err){ console.warn('undo history not restored', err); }
     // история проекта загружена при пустом стеке — привязать её к новому верху,
     // иначе следующая правка мышью свернула бы её в base
     if(typeof zcHist !== 'undefined' && zcHist.length) zcHistMark();
@@ -18859,14 +18909,15 @@ let zcReplaying = false;  // идёт повтор — команды не за�
 function zcFp(){
   return {arr: mesh ? mesh.geometry.attributes.position.array : null, top: undoStack[undoStack.length - 1] || null, n: undoStack.length};
 }
-function zcFpSame(f){
+// alias = false — f остаётся копией (запись истории шага, см. zcHistMark)
+function zcFpSame(f, alias = true){
   const g = zcFp();
   if(!f || f.top !== g.top || f.n !== g.n) return false;
   if(f.arr === g.arr) return true;
   // команда не прошла и откатилась своим снимком: массив новый, вершины те же
   if(!f.arr || !g.arr || f.arr.length !== g.arr.length) return false;
   for(let i=0;i<g.arr.length;i++) if(f.arr[i] !== g.arr[i]) return false;
-  f.arr = g.arr;
+  if(alias) f.arr = g.arr;
   return true;
 }
 // история на каждом шаге отмены: снимок отмены (верх стека) → история и
@@ -18877,9 +18928,13 @@ let zcHistAt = new WeakMap(), zcHistAtEmpty = null;
 function zcHistClone(h){
   return h.map(s => s.command === 'base' ? Object.assign({}, s) : Object.assign({}, s, {args: JSON.parse(JSON.stringify(s.args))}));
 }
+// В записи шага — КОПИЯ вершин: предпросмотр сдвига ребра (applyEdgeDelta),
+// перетаскивание вершины, правка радиуса дуги пишут прямо в живой массив
+// сетки. Со ссылкой на него запись прошлого шага портилась, и undo после
+// move_edge сворачивал историю в base («edits outside the history»)
 function zcHistMark(){
   zcHistFp = zcFp();
-  const rec = {hist: zcHistClone(zcHist), fp: zcFp()};
+  const rec = {hist: zcHistClone(zcHist), fp: Object.assign(zcFp(), {arr: zcHistFp.arr ? zcHistFp.arr.slice() : null})};
   if(zcHistFp.top) zcHistAt.set(zcHistFp.top, rec); else zcHistAtEmpty = rec;
 }
 // модель менялась мимо истории — рецепт продолжается от её нынешнего вида
@@ -18888,7 +18943,7 @@ function zcHistSync(note){
   if(!mesh){ zcHist = []; zcHistFp = null; return; }
   const top = undoStack[undoStack.length - 1] || null;
   const known = top ? zcHistAt.get(top) : zcHistAtEmpty;
-  if(known && zcFpSame(known.fp)){ zcHist = zcHistClone(known.hist); zcHistFp = known.fp; return; }
+  if(known && zcFpSame(known.fp, false)){ zcHist = zcHistClone(known.hist); zcHistFp = Object.assign({}, known.fp, {arr: mesh.geometry.attributes.position.array}); return; }
   zcHist = [{command: 'base', snap: takeSnapshot(), note: note || (zcHist.length ? 'edits outside the history' : 'model without a recipe')}];
   zcHistMark();
 }
@@ -19109,8 +19164,18 @@ if(HAS_SERVER && window.EventSource){
     }catch(err){
       out = {id: msg.id, ok: false, error: String(err && err.message || err)};
     }
-    fetch('/agent/result', {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(out)})
-      .catch(() => {});
+    // ответ — с повторами: под нагрузкой Windows иногда роняет соединение
+    // (ERR_CONNECTION_TIMED_OUT, ERR_NO_BUFFER_SPACE), и потерянный ответ
+    // держал мост «занятым» 10 минут, хотя вкладка давно досчитала.
+    // Лишний повтор сервер выбрасывает (ответ на тот же id)
+    const body = JSON.stringify(out);
+    for(let i = 0, wait = 300; i < 6; i++, wait *= 2){
+      try{
+        const r = await fetch('/agent/result', {method: 'POST', headers: {'Content-Type': 'application/json'}, body});
+        if(r.ok || r.status < 500) break;
+      }catch(_){}
+      await new Promise(res => setTimeout(res, wait));
+    }
   });
 }
 

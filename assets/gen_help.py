@@ -12,6 +12,7 @@ import os
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 TOOLS = os.path.join(ROOT, 'web', 'tools.js')
+NATIVE = os.path.join(ROOT, 'web', 'tools_native.js')  # команды без вкладки
 HELP = os.path.join(ROOT, 'HELP.md')
 BEGIN, END = '<!-- commands:begin -->', '<!-- commands:end -->'
 
@@ -32,14 +33,19 @@ GROUPS = [
     ('Цвет: многоцветная печать', ['paint_face', 'get_paints']),
     ('История шагов', ['get_history', 'edit_step', 'delete_step', 'undo']),
     ('Машина: обводка по фото и детали', ['trace_car', 'trace_reference', 'name_part']),
+    ('Без вкладки: файлы сеток (считает сам сервер)', ['mesh_check', 'mesh_repair', 'mesh_boolean']),
 ]
 
 
-def load_tools():
-    s = open(TOOLS, encoding='utf-8').read()
-    a = s.index('[', s.index('const ZC_TOOLS'))
+def load_list(path, const):
+    s = open(path, encoding='utf-8').read()
+    a = s.index('[', s.index(const))
     b = s.rindex(']')
     return json.loads(s[a:b + 1])
+
+
+def load_tools():
+    return load_list(TOOLS, 'const ZC_TOOLS') + load_list(NATIVE, 'const ZC_NATIVE_TOOLS')
 
 
 def type_of(p):
@@ -86,7 +92,7 @@ def render(tools):
     seen = set()
     lines = [BEGIN, '',
              '## Все команды (%d)' % len(tools), '',
-             '_Сгенерировано из `web/tools.js` скриптом `assets/gen_help.py` — правьте'
+             '_Сгенерировано из `web/tools.js` и `web/tools_native.js` скриптом `assets/gen_help.py` — правьте'
              ' описания там и перезапустите скрипт._', '']
     toc = []
     body = []

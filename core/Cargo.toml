@@ -11,8 +11,13 @@ description = "Ядро геометрии ZeroCAD на Rust: те же функ
 [lib]
 crate-type = ["cdylib", "rlib"]
 
+# opt-level 2, а не 3: по замерам (core/wasm-size.py и прогон ядра в Node)
+# так же быстро, а wasm на 7 КБ меньше; "s" и "z" меньше ещё, но в 1.3–2.8
+# раза медленнее. strip — без секции имён (14 КБ). На числа не влияет: в
+# wasm нет FMA и быстрой математики, хэши результатов у всех сборок равны
 [profile.release]
-opt-level = 3
+opt-level = 2
 lto = true
 codegen-units = 1
 panic = "abort"
+strip = true
