@@ -844,6 +844,19 @@ function geomCoreGuides(pre = []){
 // оставляет точки пересечения как есть — рёбра короче 0.05 мм у среза
 // плоскостью, текста, скругления (полка: 587 щепок против 39 у Manifold).
 // Бит в бит с ядром (tidy_after_bool)
+// Ремонт пар загибов после булевой на пути переноса тела (зеркало, перенос,
+// массив): главный путь булевых делает это в solidBoolFinish, а сюда он не
+// доходил — зеркало полки оставляло 2 загиба из 33, что дала булева.
+// Бит в бит с fix_fold_pairs (src/doc.rs)
+function fixFoldPairs(){
+  const f0 = foldKinds(mesh.geometry.attributes.position.array)[0];
+  if(!f0) return;
+  const keep = mesh.geometry.attributes.position.array.slice();
+  setMeshFromArray(repairFoldPairs(keep, 4));
+  cleanupMesh();
+  const pos = mesh.geometry.attributes.position.array;
+  if(openEdgeCount() > 0 || nonManifoldEdgeCount() > 0 || foldKinds(pos)[0] >= f0) setMeshFromArray(keep);
+}
 function tidyAfterBool(){
   const pos0 = mesh.geometry.attributes.position.array;
   if(geomRustOn()){
@@ -2225,7 +2238,7 @@ function repairFoldPairs(pos, maxPasses = 4){
         const a = T[t][e], b = T[t][(e+1)%3], u = half.get(b + '>' + a);
         if(u == null || used.has(u)) continue;
         const nu = nrm(u), lu = Math.hypot(...nu);
-        if(lu < 1e-12 || lu / 2 > 0.05) continue;
+        if(lu < 1e-12 || lu / 2 > 0.5) continue; // бит в бит с ядром (afterbool.rs)
         if((nt[0]*nu[0] + nt[1]*nu[1] + nt[2]*nu[2]) / (lt * lu) > -0.98) continue;
         const r = T[u].find(k => k !== a && k !== b);
         // ребро t (не a–b), на котором лежит r

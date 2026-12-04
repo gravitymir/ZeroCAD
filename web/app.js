@@ -3892,7 +3892,10 @@ function applyBodyTransform(tris, mats, keep){
   setMeshFromArray(arr);
   cleanupMesh();
   if(openEdgeCount() > 0) healAll();
-  if(usedBool) tidyAfterBool(); // копии срослись — щепки по линии стыка
+  if(usedBool){
+    tidyAfterBool(); // копии срослись — щепки по линии стыка
+    fixFoldPairs();  // и сложенные лоскуты, которые булева оставила
+  }
   hardEdges = newHard;
   paints = newPaints; curvedSurfs = newSurfs;
   restoreGuides(newGuides);

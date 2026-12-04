@@ -1244,6 +1244,23 @@ fn body_at(d: &Doc, a: &Json) -> Result<Option<Vec<usize>>, String> {
 
 /// applyBodyTransform(tris, mats, keep): копии тела по матрицам; касающиеся —
 /// объединяются; линии и жёсткие рёбра на теле едут вместе с ним
+/// Ремонт пар загибов после булевой на пути apply_body_transform (зеркало,
+/// перенос, массив): главный путь булевых делает это в solid_bool_finish, а
+/// сюда он не доходил. Зеркало полки давало 33 загиба сразу из булевой,
+/// tidy_after_bool снимал 31, последние два оставались до экспорта.
+/// Результат берём, только если сетка не открылась и загибов стало меньше
+fn fix_fold_pairs(m: &mut Vec<f32>) {
+    let f0 = zc_core::fold_kinds(m).0;
+    if f0 == 0 {
+        return;
+    }
+    let Ok(r) = zc_core::repair_fold_pairs(m, 4) else { return };
+    let c = zc_core::cleanup_mesh(&r).unwrap_or(r);
+    if zc_core::open_edge_count(&c) == 0 && zc_core::non_manifold_edge_count(&c) == 0 && zc_core::fold_kinds(&c).0 < f0 {
+        *m = c;
+    }
+}
+
 fn apply_body_transform(d: &mut Doc, tris: Option<Vec<usize>>, mats: &[crate::xform::M4], keep: bool) -> Result<Vec<(&'static str, Json)>, String> {
     let pos = d.mesh.clone();
     let nt = pos.len() / 9;
@@ -1331,6 +1348,7 @@ fn apply_body_transform(d: &mut Doc, tris: Option<Vec<usize>>, mats: &[crate::xf
         if let Some(t) = zc_core::tidy_after_bool(&m2, &d.lock()) {
             m2 = t;
         }
+        fix_fold_pairs(&mut m2);
     }
     d.mesh = m2;
     d.hard = new_hard;
