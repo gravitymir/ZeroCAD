@@ -2436,21 +2436,39 @@ function flipFolds(pos){
 // 0.01 мм к плоскости другого) — плёнка или вывернутый треугольник, изъян.
 // Клин: расходятся заметнее — честное тонкое лезвие материала.
 // [загибы, клинья]. Бит в бит с fold_kinds (core/src/afterbool.rs)
-// fixFolds: треугольник, сложенный на соседа в той же плоскости, —
-// flipFolds; берём, если загибов меньше, сетка не хуже и объём тот же.
-// Зовут импорт и выдавливание (если загибов прибавилось)
+// fixFolds: треугольник, сложенный на соседа в той же плоскости, — лестница
+// лечилок по порядку: переворот ребра (flipFolds), ремонт пары щепка-на-грани
+// (repairFoldPairs, им в заходе 50 вылечилось зеркало), аннигиляция
+// копланарных слоёв (healCoplanarOverlaps). Каждая берётся только если
+// загибов стало строго меньше, а открытых, немногообразных рёбер и объёма не
+// хуже; после каждой удачи пробуем остальные снова. Было только flipFolds —
+// на сложенной плёнке от среза, правки шага и сдвига ребра он отдаёт null, и
+// загибы доезжали до экспорта. Зовут импорт, выдавливание и правки граней и
+// рёбер (бит в бит с fix_folds в doc.rs)
 function fixFolds(){
-  const pos = mesh.geometry.attributes.position.array;
-  const f0 = foldKinds(pos)[0];
-  if(!f0) return;
-  const m = flipFolds(pos);
-  if(!m) return;
-  const o0 = openEdgeCount(), n0 = nonManifoldEdgeCount(), v0 = meshVolumeOf(pos);
-  const tol = 0.05 > Math.abs(v0) * 1e-5 ? 0.05 : Math.abs(v0) * 1e-5;
-  const keep = pos.slice();
-  setMeshFromArray(m);
-  if(!(foldKinds(m)[0] < f0 && openEdgeCount() <= o0 && nonManifoldEdgeCount() <= n0 && Math.abs(meshVolumeOf(m) - v0) <= tol))
-    setMeshFromArray(keep);
+  for(let pass=0; pass<3; pass++){
+    const keep = mesh.geometry.attributes.position.array.slice();
+    const f0 = foldKinds(keep)[0];
+    if(!f0) return;
+    const o0 = openEdgeCount(), n0 = nonManifoldEdgeCount(), v0 = meshVolumeOf(keep);
+    const tol = 0.05 > Math.abs(v0) * 1e-5 ? 0.05 : Math.abs(v0) * 1e-5;
+    const same = m => m.length === keep.length && m.every((x, i) => x === keep[i]);
+    const cands = [
+      () => { const m = flipFolds(keep); if(!m) return false; setMeshFromArray(m); return true; },
+      () => { const m = repairFoldPairs(keep, 4); if(!m) return false; setMeshFromArray(m); cleanupMesh(); return true; },
+      () => { healCoplanarOverlaps();
+              if(same(mesh.geometry.attributes.position.array)) return false;
+              cleanupMesh(); return true; },
+    ];
+    let ok = false;
+    for(const c of cands){
+      setMeshFromArray(keep);
+      if(!c()) continue;
+      const m = mesh.geometry.attributes.position.array;
+      if(foldKinds(m)[0] < f0 && openEdgeCount() <= o0 && nonManifoldEdgeCount() <= n0 && Math.abs(meshVolumeOf(m) - v0) <= tol){ ok = true; break; }
+    }
+    if(!ok){ setMeshFromArray(keep); return; }
+  }
 }
 function foldKinds(pos){
   const edges = new Map(), N = [];

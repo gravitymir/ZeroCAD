@@ -5688,17 +5688,28 @@ function applySlice(P, n, snap){
     weldVertices(0.0015); cleanupMesh();
     if(openEdgeCount() || nonManifoldEdgeCount()) healAll();
     tidyAfterBool(); // точки среза у вершин — рёбра короче 0.05 мм
-    return openEdgeCount() + nonManifoldEdgeCount();
+    return [openEdgeCount() + nonManifoldEdgeCount(), foldKinds(mesh.geometry.attributes.position.array)[0]];
   };
   // planeCut режет сетку сам; плоскость по уже существующей грани (обрезка
   // заливки по передней стенке полки) оставляла дыры — тогда тот же срез
-  // вычитанием коробки точной булевой, если вышло лучше. Документ — cut_plane
-  const bad = finish(out);
-  if(bad){
+  // вычитанием коробки точной булевой, если вышло лучше. Документ — cut_plane.
+  // Загибы считаем наравне с дырами: плоскость, легшая на существующую грань,
+  // у planeCut оставляла грань отрезанной стороны на месте, и срез выходил
+  // двуслойной плёнкой — у полки shelf_crookstown_FINAL 1844 загиба на
+  // замкнутой сетке (срез по x = 108.3). Дыр при этом нет, так что запасной
+  // путь не включался вовсе
+  const f0 = foldKinds(pos)[0];
+  const [bad, folds] = finish(out);
+  if(bad || folds > f0){
     const keep = mesh.geometry.attributes.position.array.slice();
     let out2 = null;
     try{ out2 = slicePlaneArray(pos, P, n, true); }catch(_){}
-    if(!(out2 && out2.length && finish(out2) < bad)) setMeshFromArray(keep);
+    let better = false;
+    if(out2 && out2.length){
+      const [bad3, folds3] = finish(out2);
+      better = bad3 < bad || (bad3 === bad && folds3 < folds);
+    }
+    if(!better) setMeshFromArray(keep);
   }
   dropAirGuides(pos);
   if(!modified){ modified = true; s_mod.textContent = 'yes'; }
@@ -19525,6 +19536,10 @@ function zcToolList(){
       missing.length ? 'нет реализации: ' + missing.join(', ') : '',
       extra.length ? 'нет схемы: ' + extra.join(', ') : '');
 })();
+// Команды правок граней и рёбер: загиб после них — отказ (см. zcExec ниже).
+// Булевы пути (зеркало, перенос, массив) сюда не входят: там загибы другого
+// происхождения, открытый баг №2. Бит в бит с FOLD_GUARD в doc.rs
+const FOLD_GUARD = ['extrude_face', 'cut_through', 'cut_plane', 'add_text', 'shell_body', 'move_edge'];
 // pattern {count, axis_point, axis, angle}: команда строит тело один раз,
 // а режет/добавляет его count раз по кругу — одной операцией и одним шагом
 // отмены (плавники по стенке, отверстия по фланцу)
@@ -19762,6 +19777,17 @@ async function zcExec(name, a){
   const c = ZC_COMMANDS[name];
   if(!c) throw new Error('unknown command ' + name);
   lastBoolPath = '';
+  // Загиб (плёнка нулевой толщины: два треугольника лежат друг на друге
+  // навстречу) печати не поддаётся — слайсер на нём даёт дыру. Правки граней
+  // и рёбер отдавали такое тело молча: в стрессе 18 сбоев из 27 — ровно
+  // такие. Теперь после команды из списка загибы считаются заново, и если их
+  // прибавилось — полный откат по стопке отмены и ошибка, как у выдавливания
+  // при открытых рёбрах. Лечилки (fixFolds) к этому моменту уже отработали
+  // внутри команды. Бит в бит с run в doc.rs
+  const guard = FOLD_GUARD.includes(name) && !!mesh;
+  const f0 = guard ? foldKinds(mesh.geometry.attributes.position.array)[0] : 0;
+  const u0 = guard ? undoStack.length : 0;
+  const snap0 = guard ? takeSnapshot() : null;
   let res;
   if(a.pattern != null){
     if(!PATTERN_COMMANDS.includes(name)) throw new Error('pattern is not supported by ' + name);
@@ -19770,6 +19796,14 @@ async function zcExec(name, a){
     finally{ zcPatternMats = null; }
     if(res && typeof res === 'object' && !Array.isArray(res)) res.pattern_copies = a.pattern.count | 0;
   } else res = await c.run(a);
+  if(guard && mesh){
+    const f1 = foldKinds(mesh.geometry.attributes.position.array)[0];
+    if(f1 > f0){
+      while(undoStack.length > u0) undo(true);
+      applySnapshot(snap0);
+      throw new Error(name + ' would fold the surface onto itself (' + (f1 - f0) + ' folded edges) — undone. The face or the wall is probably too thin here');
+    }
+  }
   // каким путём прошли булевы инструментов: exact — точный, bsp — запасной
   if(lastBoolPath && res && typeof res === 'object' && !Array.isArray(res)) res.boolean = lastBoolPath;
   return res;

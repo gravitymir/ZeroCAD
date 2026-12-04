@@ -929,16 +929,24 @@ fn add_frustum(d: &mut Doc, a: &Json) -> Result<Json, String> {
 /// откат последней правки без ветки повтора (undo(true) во вкладке)
 fn drop_last(d: &mut Doc) {
     if let Some(s) = d.undo.pop() {
-        d.mesh = s.mesh;
-        d.guides = s.guides;
-        d.hard = s.hard;
-        d.anchors = s.anchors;
-        d.sketches = s.sketches;
-        d.paints = s.paints;
-        d.set("surfs", s.surfs);
-        d.hist = s.hist;
+        restore_snap(d, s);
     }
 }
+/// снимок обратно в документ (сам снимок со стопки отмены не снимается)
+fn restore_snap(d: &mut Doc, s: Snap) {
+    d.mesh = s.mesh;
+    d.guides = s.guides;
+    d.hard = s.hard;
+    d.anchors = s.anchors;
+    d.sketches = s.sketches;
+    d.paints = s.paints;
+    d.set("surfs", s.surfs);
+    d.hist = s.hist;
+}
+/// Команды правок граней и рёбер: загиб после них — отказ (см. `run` ниже).
+/// Булевы пути (зеркало, перенос, массив) сюда не входят: там загибы другого
+/// происхождения, открытый баг №2
+const FOLD_GUARD: [&str; 6] = ["extrude_face", "cut_through", "cut_plane", "add_text", "shell_body", "move_edge"];
 
 fn change_of(res: &[(&'static str, Json)]) -> f64 {
     res.iter().find(|(k, _)| *k == "volume_change_mm3").and_then(|(_, v)| v.as_f64()).unwrap_or(0.0)
@@ -1664,7 +1672,7 @@ fn cut_plane(d: &mut Doc, a: &Json) -> Result<Json, String> {
     let snap = d.snap();
     d.push_undo(snap);
     let lock = d.lock();
-    let finish = |mut m2: Vec<f32>| -> (Vec<f32>, usize) {
+    let finish = |mut m2: Vec<f32>| -> (Vec<f32>, usize, usize) {
         if let Some(w) = zc_core::weld_vertices(&m2, 0.0015) {
             m2 = w;
         }
@@ -1681,16 +1689,23 @@ fn cut_plane(d: &mut Doc, a: &Json) -> Result<Json, String> {
             m2 = t;
         }
         let bad = zc_core::open_edge_count(&m2) + zc_core::non_manifold_edge_count(&m2);
-        (m2, bad)
+        let f = zc_core::fold_kinds(&m2).0;
+        (m2, bad, f)
     };
     // plane_cut режет сетку сам; плоскость по уже существующей грани оставляла
-    // дыры — тогда тот же срез вычитанием коробки точной булевой, если лучше
-    let (mut m2, bad) = finish(out);
-    if bad > 0 {
+    // дыры — тогда тот же срез вычитанием коробки точной булевой, если лучше.
+    // Загибы считаем наравне с дырами: плоскость, легшая на существующую
+    // грань, у plane_cut оставляла грань отрезанной стороны на месте, и срез
+    // выходил двуслойной плёнкой — у полки shelf_crookstown_FINAL 1844 загиба
+    // на замкнутой сетке (срез по x = 108.3). Дыр при этом нет, так что
+    // запасной путь не включался вовсе
+    let f0 = zc_core::fold_kinds(&pos).0;
+    let (mut m2, bad, folds) = finish(out);
+    if bad > 0 || folds > f0 {
         if let Ok(out2) = crate::xform::slice_plane_array(&pos, p, n, true) {
             if !out2.is_empty() {
-                let (m3, bad3) = finish(out2);
-                if bad3 < bad {
+                let (m3, bad3, folds3) = finish(out2);
+                if (bad3, folds3) < (bad, folds) {
                     m2 = m3;
                 }
             }
@@ -1745,21 +1760,42 @@ fn tidy_after_edit(d: &mut Doc) {
         drop_air_guides(d, &prev);
     }
 }
-/// fixFolds: треугольник, сложенный на соседа в той же плоскости, —
-/// flip_folds; берём, если загибов меньше, сетка не хуже и объём тот же.
-/// Зовут импорт и выдавливание (если загибов прибавилось)
+/// fixFolds: треугольник, сложенный на соседа в той же плоскости, — лестница
+/// лечилок по порядку: переворот ребра (`flip_folds`), ремонт пары
+/// щепка-на-грани (`repair_fold_pairs`, им в заходе 50 вылечилось зеркало),
+/// аннигиляция копланарных слоёв (`heal_coplanar_overlaps`). Каждая берётся
+/// только если загибов стало строго меньше, а открытых, немногообразных
+/// рёбер и объёма не хуже; после каждой удачи пробуем остальные снова.
+/// Было только `flip_folds` — на сложенной плёнке от среза, правки шага и
+/// сдвига ребра он отдаёт None, и загибы доезжали до экспорта.
+/// Зовут импорт, выдавливание и правки граней и рёбер
 fn fix_folds(d: &mut Doc) {
-    let f0 = zc_core::fold_kinds(&d.mesh).0;
-    if f0 == 0 {
-        return;
-    }
-    if let Some(m) = zc_core::flip_folds(&d.mesh) {
+    for _ in 0..3 {
+        let f0 = zc_core::fold_kinds(&d.mesh).0;
+        if f0 == 0 {
+            return;
+        }
         let (o0, n0, v0) = (zc_core::open_edge_count(&d.mesh), zc_core::non_manifold_edge_count(&d.mesh), mesh_volume(&d.mesh));
         let tol = if 0.05 > v0.abs() * 1e-5 { 0.05 } else { v0.abs() * 1e-5 };
-        if zc_core::fold_kinds(&m).0 < f0 && zc_core::open_edge_count(&m) <= o0 && zc_core::non_manifold_edge_count(&m) <= n0
-            && (mesh_volume(&m) - v0).abs() <= tol
-        {
-            d.mesh = m;
+        let mut best: Option<Vec<f32>> = None;
+        let cands = [
+            zc_core::flip_folds(&d.mesh),
+            zc_core::repair_fold_pairs(&d.mesh, 4).ok().map(|r| zc_core::cleanup_mesh(&r).unwrap_or(r)),
+            zc_core::heal_coplanar_overlaps(&d.mesh).map(|r| zc_core::cleanup_mesh(&r).unwrap_or(r)),
+        ];
+        for m in cands.into_iter().flatten() {
+            if zc_core::fold_kinds(&m).0 < f0
+                && zc_core::open_edge_count(&m) <= o0
+                && zc_core::non_manifold_edge_count(&m) <= n0
+                && (mesh_volume(&m) - v0).abs() <= tol
+            {
+                best = Some(m);
+                break;
+            }
+        }
+        match best {
+            Some(m) => d.mesh = m,
+            None => return,
         }
     }
 }
@@ -5117,6 +5153,16 @@ fn exec(d: &mut Doc, name: &str, args: &Json) -> Result<Json, String> {
             Err(e) => return Err(e),
         }
     }
+    // Загиб (плёнка нулевой толщины: два треугольника лежат друг на друге
+    // навстречу) печати не поддаётся — слайсер на нём даёт дыру. Правки граней
+    // и рёбер отдавали такое тело молча: в стрессе 18 сбоев из 27 — ровно
+    // такие. Теперь после команды из списка загибы считаются заново, и если их
+    // прибавилось — полный откат по стопке отмены и ошибка, как у выдавливания
+    // при открытых рёбрах. Лечилки (`fix_folds`) к этому моменту уже
+    // отработали внутри команды
+    let guard = FOLD_GUARD.contains(&name);
+    let (f0, u0) = if guard { (zc_core::fold_kinds(&d.mesh).0, d.undo.len()) } else { (0, 0) };
+    let snap0 = if guard { Some(d.snap()) } else { None };
     let res = match name {
         "get_state" => {
             let mut r = summary(d);
@@ -5214,6 +5260,23 @@ fn exec(d: &mut Doc, name: &str, args: &Json) -> Result<Json, String> {
         "add_pattern" => add_pattern(d, args),
         "texture_surface" => texture_surface(d, args),
         _ => Err(format!("unknown command {name}")),
+    };
+    let res = match res {
+        Ok(r) if guard => {
+            let f1 = zc_core::fold_kinds(&d.mesh).0;
+            if f1 > f0 {
+                while d.undo.len() > u0 {
+                    drop_last(d);
+                }
+                if let Some(s) = snap0 {
+                    restore_snap(d, s);
+                }
+                Err(format!("{name} would fold the surface onto itself ({} folded edges) — undone. The face or the wall is probably too thin here", f1 - f0))
+            } else {
+                Ok(r)
+            }
+        }
+        other => other,
     };
     d.pattern = None;
     // zcExec: pattern_copies, затем boolean по lastBoolPath (если был)
@@ -5321,7 +5384,9 @@ mod tests {
     fn cut_plane_along_an_existing_face_stays_closed() {
         // полка после заливки ниши: срез по x = 109.1 совпадает с передней
         // стенкой — planeCut оставлял 3 открытых ребра, запасной путь
-        // (коробка точной булевой) закрывает
+        // (коробка точной булевой) закрывает. Загибы считаются наравне с
+        // дырами: на FINAL тот же случай давал замкнутую сетку с плёнкой во
+        // всю площадь среза (1844 загиба) и запасной путь не включался
         let b = std::fs::read(concat!(env!("CARGO_MANIFEST_DIR"), "/core/tests/fixtures_trim/body.stl")).unwrap();
         let n = u32::from_le_bytes(b[80..84].try_into().unwrap()) as usize;
         let mut d = Doc::empty(0);
@@ -5332,8 +5397,28 @@ mod tests {
         let r = cut_plane(&mut d, &Json::parse(r#"{"point":[109.1,136,22],"normal":[1,0,0]}"#).unwrap()).unwrap();
         assert_eq!(r.get("open_edges").and_then(Json::as_f64), Some(0.0));
         assert_eq!(r.get("nonmanifold_edges").and_then(Json::as_f64), Some(0.0));
+        assert_eq!(r.get("folded_edges").and_then(Json::as_f64), Some(0.0));
         let dv = r.get("volume_change_mm3").and_then(Json::as_f64).unwrap();
         assert!((dv + 2688.0).abs() < 0.1, "{dv}");
+    }
+
+    #[test]
+    fn an_edge_move_that_would_fold_the_surface_is_refused() {
+        // стресс, зерно 300007: фаска по контуру дна куба, затем сдвиг ребра —
+        // сетка оставалась замкнутой (дыр и рёбер на трёх гранях нет), но с
+        // загибом: плёнка нулевой толщины, слайсер даёт на ней дыру. Команда
+        // при этом отвечала «ок». Лестница лечилок такой загиб не берёт,
+        // значит полный откат и ошибка — как у выдавливания при щелях
+        let mut d = Doc::empty(0);
+        exec(&mut d, "new_shape", &Json::parse(r#"{"shape":"cube","size":40}"#).unwrap()).unwrap();
+        exec(&mut d, "bevel_outline", &Json::parse(r#"{"point":[14.3539,18.8312,0],"normal":[0,0,-1],"size":1.39,"segments":3}"#).unwrap()).unwrap();
+        let before = d.mesh.clone();
+        let steps = d.undo.len();
+        let e = exec(&mut d, "move_edge", &Json::parse(r#"{"point":[20,0.186,0.695],"distance":1.67,"end":"face"}"#).unwrap()).unwrap_err();
+        assert!(e.contains("would fold the surface onto itself"), "{e}");
+        assert_eq!(d.mesh, before, "откат не вернул сетку");
+        assert_eq!(d.undo.len(), steps, "стопка отмены выросла");
+        assert_eq!(zc_core::fold_kinds(&d.mesh).0, 0);
     }
 
     #[test]
