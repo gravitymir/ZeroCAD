@@ -118,6 +118,7 @@ fn fill_flat_holes(cur: &mut Vec<f32>) {
 
 /// `textCarveCore(segs)`. `None` — сетка не изменилась.
 pub fn text_carve(before: &[f32], segs: &[(V3, V3)], lock: &Lock) -> Option<Vec<f32>> {
+    let bad_in = bad_edges(before);
     let mut cur = before.to_vec();
     step(&mut cur, |p| split_chords(p, &chords(segs)));
     repair(&mut cur, lock);
@@ -135,6 +136,15 @@ pub fn text_carve(before: &[f32], segs: &[(V3, V3)], lock: &Lock) -> Option<Vec<
             cur = keep;
             break;
         }
+    }
+    // Врезка контура тело рвать не должна: хорды его только дробят, объём
+    // при этом не меняется вовсе. На FINAL, объединённом со своей копией
+    // (`final --seed 2 --first 4`), врезка «ZC» в грань, часть которой ушла
+    // внутрь материала второй копии, давала 107 открытых рёбер и +331 мм³ —
+    // внутренний откат в цикле перереза такого не ловит, он сравнивает
+    // с состоянием уже после первого реза. Хуже входа — не берём вовсе
+    if bad_edges(&cur) > bad_in {
+        return None;
     }
     // сравнение по битам: -0 и 0 в сетке JS — разные числа
     let same = cur.len() == before.len() && cur.iter().zip(before).all(|(a, b)| a.to_bits() == b.to_bits());

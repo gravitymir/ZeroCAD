@@ -2847,6 +2847,8 @@ function textCarveCore(segs){
     return;
   }
   // wholeLine 'outline': режет всех, кого сегмент задел, с узким прилипанием
+  const inKeep = mesh.geometry.attributes.position.array.slice();
+  const badIn = openEdgeCount() + nonManifoldEdgeCount();
   splitMeshByChords(segs, 'outline');
   const repair = () => {
     for(let i = 0; i < 80; i++){
@@ -2906,6 +2908,13 @@ function textCarveCore(segs){
     if(openEdgeCount() + nonManifoldEdgeCount() > bad0) fillFlatHoles();
     if(openEdgeCount() + nonManifoldEdgeCount() > bad0){ setMeshFromArray(keep); break; }
   }
+  // Врезка контура тело рвать не должна: хорды его только дробят, объём при
+  // этом не меняется вовсе. На FINAL, объединённом со своей копией, врезка
+  // «ZC» в грань, часть которой ушла внутрь материала второй копии, давала
+  // 107 открытых рёбер и +331 мм³ — откат в цикле перереза такого не ловит,
+  // он сравнивает с состоянием уже после первого реза. Хуже входа — не берём
+  // вовсе (бит в бит с text_carve в core/src/text.rs)
+  if(openEdgeCount() + nonManifoldEdgeCount() > badIn) setMeshFromArray(inKeep);
 }
 // вдавленный текст: одно честное вычитание тела букв, как commitPocketCSG.
 // false — точная булева отказала (страница посчитает с запасным BSP)

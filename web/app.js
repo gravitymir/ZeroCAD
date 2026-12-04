@@ -3891,11 +3891,35 @@ function applyBodyTransform(tris, mats, keep){
   pushHistory(snap);
   setMeshFromArray(arr);
   cleanupMesh();
-  if(openEdgeCount() > 0) healAll();
-  if(usedBool){
-    tidyAfterBool(); // копии срослись — щепки по линии стыка
-    fixFoldPairs();  // и сложенные лоскуты, которые булева оставила
+  // Хвост после булевой считается дважды — с лечилкой и без, — и берётся тот,
+  // у кого меньше открытых и немногообразных рёбер (при равенстве — загибов).
+  // healAll бралась без всякой проверки, а она не всегда лечит: на зеркале
+  // FINAL булева отдавала 6 открытых рёбер при нуле немногообразных, а
+  // лечилка выменивала 3 открытых на 21 немногообразное и 89 загибов — и
+  // tidyAfterBool из такого уже не выбирался, хотя без лечилки он закрывает
+  // всё. Но и выбросить её нельзя: на переносе копией она сама открытых рёбер
+  // не убирает, зато после неё tidyAfterBool убирает все три. Поэтому решает
+  // не она сама, а итог хвоста (бит в бит с applyBodyTransform в doc.rs)
+  const finishTail = () => {
+    if(usedBool){
+      tidyAfterBool(); // копии срослись — щепки по линии стыка
+      fixFoldPairs();  // и сложенные лоскуты, которые булева оставила
+    }
+    return mesh.geometry.attributes.position.array.slice();
+  };
+  const score = () => [openEdgeCount() + nonManifoldEdgeCount(), foldKinds(mesh.geometry.attributes.position.array)[0]];
+  const m2 = mesh.geometry.attributes.position.array.slice();
+  let healed = null, hs = null;
+  if(openEdgeCount() > 0){
+    healAll();
+    if(!(mesh.geometry.attributes.position.array.length === m2.length &&
+         mesh.geometry.attributes.position.array.every((x, i) => x === m2[i]))){
+      healed = finishTail(); hs = score();
+    }
+    setMeshFromArray(m2);
   }
+  const plain = finishTail(), ps = score();
+  setMeshFromArray(healed && (hs[0] < ps[0] || (hs[0] === ps[0] && hs[1] < ps[1])) ? healed : plain);
   hardEdges = newHard;
   paints = newPaints; curvedSurfs = newSurfs;
   restoreGuides(newGuides);
@@ -19536,9 +19560,12 @@ function zcToolList(){
       missing.length ? 'нет реализации: ' + missing.join(', ') : '',
       extra.length ? 'нет схемы: ' + extra.join(', ') : '');
 })();
-// Команды правок граней и рёбер: загиб после них — отказ (см. zcExec ниже).
-// Булевы пути (зеркало, перенос, массив) сюда не входят: там загибы другого
-// происхождения, открытый баг №2. Бит в бит с FOLD_GUARD в doc.rs
+// Команды, после которых тело обязано остаться целым (см. zcExec ниже):
+// открытых и немногообразных рёбер не больше, чем было. Загибы считаются
+// только у правок граней и рёбер (FOLD_GUARD) — у transform_body загибы
+// другого происхождения, это открытый баг №2, и запрет его бы спрятал, а не
+// вылечил. Бит в бит с HEALTH_GUARD и FOLD_GUARD в doc.rs
+const HEALTH_GUARD = ['extrude_face', 'cut_through', 'cut_plane', 'add_text', 'shell_body', 'move_edge', 'mirror_body'];
 const FOLD_GUARD = ['extrude_face', 'cut_through', 'cut_plane', 'add_text', 'shell_body', 'move_edge'];
 // pattern {count, axis_point, axis, angle}: команда строит тело один раз,
 // а режет/добавляет его count раз по кругу — одной операцией и одним шагом
@@ -19777,15 +19804,18 @@ async function zcExec(name, a){
   const c = ZC_COMMANDS[name];
   if(!c) throw new Error('unknown command ' + name);
   lastBoolPath = '';
-  // Загиб (плёнка нулевой толщины: два треугольника лежат друг на друге
-  // навстречу) печати не поддаётся — слайсер на нём даёт дыру. Правки граней
-  // и рёбер отдавали такое тело молча: в стрессе 18 сбоев из 27 — ровно
-  // такие. Теперь после команды из списка загибы считаются заново, и если их
-  // прибавилось — полный откат по стопке отмены и ошибка, как у выдавливания
-  // при открытых рёбрах. Лечилки (fixFolds) к этому моменту уже отработали
-  // внутри команды. Бит в бит с run в doc.rs
-  const guard = FOLD_GUARD.includes(name) && !!mesh;
-  const f0 = guard ? foldKinds(mesh.geometry.attributes.position.array)[0] : 0;
+  // Тело после команды обязано остаться целым. Открытое или немногообразное
+  // ребро — дыра, загиб (плёнка нулевой толщины: два треугольника лежат друг
+  // на друге навстречу) — тоже дыра для слайсера. Команды из списков отдавали
+  // такое тело молча: в стрессе это были 18 сбоев из 27 по загибам и 3 BROKEN
+  // по дырам. Теперь счёт заново, и если стало хуже — полный откат по стопке
+  // отмены и ошибка, как у выдавливания при открытых рёбрах. Лечилки
+  // (fixFolds, ремонт внутри команды) к этому моменту уже отработали.
+  // Бит в бит с exec в doc.rs
+  const guard = HEALTH_GUARD.includes(name) && !!mesh;
+  const foldsToo = FOLD_GUARD.includes(name);
+  const f0 = guard && foldsToo ? foldKinds(mesh.geometry.attributes.position.array)[0] : 0;
+  const o0 = guard ? openEdgeCount() : 0, n0 = guard ? nonManifoldEdgeCount() : 0;
   const u0 = guard ? undoStack.length : 0;
   const snap0 = guard ? takeSnapshot() : null;
   let res;
@@ -19797,11 +19827,15 @@ async function zcExec(name, a){
     if(res && typeof res === 'object' && !Array.isArray(res)) res.pattern_copies = a.pattern.count | 0;
   } else res = await c.run(a);
   if(guard && mesh){
-    const f1 = foldKinds(mesh.geometry.attributes.position.array)[0];
-    if(f1 > f0){
+    const o1 = openEdgeCount(), n1 = nonManifoldEdgeCount();
+    const f1 = foldsToo ? foldKinds(mesh.geometry.attributes.position.array)[0] : f0;
+    const what = [o1 > o0 ? (o1 - o0) + ' open edges' : '',
+                  n1 > n0 ? (n1 - n0) + ' edges on three faces' : '',
+                  f1 > f0 ? (f1 - f0) + ' folded edges' : ''].filter(Boolean);
+    if(what.length){
       while(undoStack.length > u0) undo(true);
       applySnapshot(snap0);
-      throw new Error(name + ' would fold the surface onto itself (' + (f1 - f0) + ' folded edges) — undone. The face or the wall is probably too thin here');
+      throw new Error(name + ' would break the body (' + what.join(', ') + ') — undone. The face or the wall is probably too thin here');
     }
   }
   // каким путём прошли булевы инструментов: exact — точный, bsp — запасной

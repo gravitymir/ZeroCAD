@@ -943,9 +943,12 @@ fn restore_snap(d: &mut Doc, s: Snap) {
     d.set("surfs", s.surfs);
     d.hist = s.hist;
 }
-/// Команды правок граней и рёбер: загиб после них — отказ (см. `run` ниже).
-/// Булевы пути (зеркало, перенос, массив) сюда не входят: там загибы другого
-/// происхождения, открытый баг №2
+/// Команды, после которых тело обязано остаться целым (см. `exec` ниже):
+/// открытых и немногообразных рёбер не больше, чем было. Загибы считаются
+/// только у правок граней и рёбер (`FOLD_GUARD`) — у `transform_body`
+/// загибы другого происхождения, это открытый баг №2, и запрет его бы
+/// спрятал, а не вылечил
+const HEALTH_GUARD: [&str; 7] = ["extrude_face", "cut_through", "cut_plane", "add_text", "shell_body", "move_edge", "mirror_body"];
 const FOLD_GUARD: [&str; 6] = ["extrude_face", "cut_through", "cut_plane", "add_text", "shell_body", "move_edge"];
 
 fn change_of(res: &[(&'static str, Json)]) -> f64 {
@@ -1359,18 +1362,35 @@ fn apply_body_transform(d: &mut Doc, tris: Option<Vec<usize>>, mats: &[crate::xf
     if let Some(c) = zc_core::cleanup_mesh(&m2) {
         m2 = c;
     }
-    if zc_core::open_edge_count(&m2) > 0 {
-        if let Some(h) = zc_core::heal_all(&m2) {
-            m2 = h;
-        }
-    }
+    // Хвост после булевой считается дважды — с лечилкой и без, — и берётся
+    // тот, у кого меньше открытых и немногообразных рёбер (при равенстве —
+    // загибов). `heal_all` бралась без всякой проверки, а она не всегда
+    // лечит: на зеркале FINAL (`final --seed 2 --first 13`) булева отдавала
+    // 6 открытых рёбер при нуле немногообразных, а лечилка выменивала
+    // 3 открытых на 21 немногообразное и 89 загибов — и `tidy_after_bool`
+    // из такого уже не выбирался, хотя без лечилки он закрывает всё.
+    // Но и выбросить её нельзя: на переносе копией (`final --seed 3
+    // --first 11`) она сама открытых рёбер не убирает (3 до и 3 после),
+    // зато после неё `tidy_after_bool` убирает все три. Поэтому решает
+    // не она сама, а итог хвоста
+    let lock = d.lock();
     // копии срослись — щепки по линии стыка (линии ещё прежние, как во вкладке)
-    if used_bool {
-        if let Some(t) = zc_core::tidy_after_bool(&m2, &d.lock()) {
-            m2 = t;
+    let finish = |mut m: Vec<f32>| -> Vec<f32> {
+        if used_bool {
+            if let Some(t) = zc_core::tidy_after_bool(&m, &lock) {
+                m = t;
+            }
+            fix_fold_pairs(&mut m);
         }
-        fix_fold_pairs(&mut m2);
-    }
+        m
+    };
+    let score = |m: &[f32]| (zc_core::open_edge_count(m) + zc_core::non_manifold_edge_count(m), zc_core::fold_kinds(m).0);
+    let healed = if zc_core::open_edge_count(&m2) > 0 { zc_core::heal_all(&m2).map(&finish) } else { None };
+    let plain = finish(m2);
+    m2 = match healed {
+        Some(h) if score(&h) < score(&plain) => h,
+        _ => plain,
+    };
     d.mesh = m2;
     d.hard = new_hard;
     d.guides = new_guides;
@@ -5153,15 +5173,21 @@ fn exec(d: &mut Doc, name: &str, args: &Json) -> Result<Json, String> {
             Err(e) => return Err(e),
         }
     }
-    // Загиб (плёнка нулевой толщины: два треугольника лежат друг на друге
-    // навстречу) печати не поддаётся — слайсер на нём даёт дыру. Правки граней
-    // и рёбер отдавали такое тело молча: в стрессе 18 сбоев из 27 — ровно
-    // такие. Теперь после команды из списка загибы считаются заново, и если их
-    // прибавилось — полный откат по стопке отмены и ошибка, как у выдавливания
-    // при открытых рёбрах. Лечилки (`fix_folds`) к этому моменту уже
-    // отработали внутри команды
-    let guard = FOLD_GUARD.contains(&name);
-    let (f0, u0) = if guard { (zc_core::fold_kinds(&d.mesh).0, d.undo.len()) } else { (0, 0) };
+    // Тело после команды обязано остаться целым. Открытое или немногообразное
+    // ребро — дыра, загиб (плёнка нулевой толщины: два треугольника лежат
+    // друг на друге навстречу) — тоже дыра для слайсера. Команды из списков
+    // отдавали такое тело молча: в стрессе это были 18 сбоев из 27 по загибам
+    // и 3 BROKEN по дырам. Теперь счёт заново, и если стало хуже — полный
+    // откат по стопке отмены и ошибка, как у выдавливания при открытых
+    // рёбрах. Лечилки (`fix_folds`, ремонт внутри команды) к этому моменту
+    // уже отработали
+    let guard = HEALTH_GUARD.contains(&name);
+    let folds_too = FOLD_GUARD.contains(&name);
+    let (f0, o0, n0, u0) = if guard {
+        (zc_core::fold_kinds(&d.mesh).0, zc_core::open_edge_count(&d.mesh), zc_core::non_manifold_edge_count(&d.mesh), d.undo.len())
+    } else {
+        (0, 0, 0, 0)
+    };
     let snap0 = if guard { Some(d.snap()) } else { None };
     let res = match name {
         "get_state" => {
@@ -5263,17 +5289,28 @@ fn exec(d: &mut Doc, name: &str, args: &Json) -> Result<Json, String> {
     };
     let res = match res {
         Ok(r) if guard => {
-            let f1 = zc_core::fold_kinds(&d.mesh).0;
+            let (o1, n1) = (zc_core::open_edge_count(&d.mesh), zc_core::non_manifold_edge_count(&d.mesh));
+            let f1 = if folds_too { zc_core::fold_kinds(&d.mesh).0 } else { f0 };
+            let mut what = Vec::new();
+            if o1 > o0 {
+                what.push(format!("{} open edges", o1 - o0));
+            }
+            if n1 > n0 {
+                what.push(format!("{} edges on three faces", n1 - n0));
+            }
             if f1 > f0 {
+                what.push(format!("{} folded edges", f1 - f0));
+            }
+            if what.is_empty() {
+                Ok(r)
+            } else {
                 while d.undo.len() > u0 {
                     drop_last(d);
                 }
                 if let Some(s) = snap0 {
                     restore_snap(d, s);
                 }
-                Err(format!("{name} would fold the surface onto itself ({} folded edges) — undone. The face or the wall is probably too thin here", f1 - f0))
-            } else {
-                Ok(r)
+                Err(format!("{name} would break the body ({}) — undone. The face or the wall is probably too thin here", what.join(", ")))
             }
         }
         other => other,
@@ -5415,7 +5452,7 @@ mod tests {
         let before = d.mesh.clone();
         let steps = d.undo.len();
         let e = exec(&mut d, "move_edge", &Json::parse(r#"{"point":[20,0.186,0.695],"distance":1.67,"end":"face"}"#).unwrap()).unwrap_err();
-        assert!(e.contains("would fold the surface onto itself"), "{e}");
+        assert!(e.contains("would break the body (1 folded edges)"), "{e}");
         assert_eq!(d.mesh, before, "откат не вернул сетку");
         assert_eq!(d.undo.len(), steps, "стопка отмены выросла");
         assert_eq!(zc_core::fold_kinds(&d.mesh).0, 0);

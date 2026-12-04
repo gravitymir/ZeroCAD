@@ -1572,6 +1572,47 @@ def export_3mf_and_open_it_back():
         assert 'cannot read' in str(e), e
 
 
+@case
+def the_shelf_survives_a_mirror_and_a_text():
+    """Три сбоя BROKEN из стресса (заход 53), все на эталоне FINAL.
+
+    Зеркало после выдавливания: булева отдавала 6 открытых рёбер при нуле
+    немногообразных, а heal_all выменивал 3 открытых на 21 немногообразное
+    и 89 загибов — и tidy_after_bool из такого уже не выбирался. Текст
+    поверх тела, объединённого со своей копией: врезка контура в грань,
+    часть которой ушла внутрь материала копии, давала 107 открытых рёбер
+    и +331 мм³ вместо +16.6 (хорды объём менять не должны вовсе).
+    Третий случай — объединение четырёх копий полки — булева честно не
+    вытягивает, и команда обязана отказать, а не отдать дырявое тело."""
+    FINAL = 'tests/fixtures/bench_final.3mf'
+    call('import_3mf', {'path': FINAL})
+    d = call('extrude_face', {'point': [58.4457, 223.0411, 0], 'normal': [0, 0, -1], 'distance': -0.82})
+    closed(d, 'extrude before the mirror')
+    d = call('mirror_body', {'plane_point': [85.2269, 148.746, 2], 'plane_normal': [0, 0, 1], 'mode': 'join'})
+    closed(d, 'mirror join')
+    assert d['folded_edges'] == 0, d
+
+    call('import_3mf', {'path': FINAL})
+    d = call('transform_body', {'move': [2.54, -0.68, 2.02], 'copies': 1})
+    closed(d, 'move with a copy')
+    d = call('add_text', {'text': 'ZC', 'center': [88.0809, 83.2547, 2], 'normal': [0, 0, 1], 'height': 5.2, 'depth': 0.51})
+    closed(d, 'raised text on the joined copies')
+    near(d['volume_change_mm3'], 16.556, 0.01, 'raised text volume')
+
+    call('import_3mf', {'path': FINAL})
+    d = call('transform_body', {'move': [-1.44, -4.06, 3.73], 'copies': 1})
+    closed(d, 'move with a copy before the mirror')
+    tris, vol = d['triangles'], d['volume_mm3']
+    try:
+        d = call('mirror_body', {'plane_point': [108.3, 44.0712, 26.3668], 'plane_normal': [0, 0, 1], 'mode': 'join'})
+        raise AssertionError('a mirror that tears the body must be refused, got ' + repr(d))
+    except McpError as e:
+        assert 'would break the body (12 open edges)' in str(e), e
+    d = call('get_state', {})
+    closed(d, 'after the refused mirror')
+    assert (d['triangles'], d['volume_mm3'], d['undo_steps']) == (tris, vol, 1), d
+
+
 def main():
     global URL
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
