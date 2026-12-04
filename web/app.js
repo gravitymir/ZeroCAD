@@ -119,6 +119,14 @@ persp.up.set(0,0,1);
 // ровно как клик по углу (+X+Y+Z) ViewCube — изометрия: наклон atan(1/√2) ≈ 35.26°
 const HOME_YAW = Math.PI/4, HOME_PITCH = Math.atan2(1, Math.SQRT2);
 let camDist = 190, yaw = HOME_YAW, pitch = HOME_PITCH;
+// 3D-окно в ортографии (цифровой 5 в Blender): своя камера, каждый кадр
+// повторяет позицию перспективной; высота кадра — как у перспективы на
+// расстоянии camDist. Виды 1/3/7/9 включают её сами, вращение — выключает
+// (Auto Perspective, в Blender включено по умолчанию)
+const orthoMain = new THREE.OrthographicCamera(-1, 1, 1, -1, 0.1, 10000);
+orthoMain.up.set(0, 0, 1);
+let viewOrtho = false, viewOrthoAuto = false;
+function mainCam(){ return viewOrtho ? orthoMain : persp; }
 const camTarget = new THREE.Vector3(20,20,15);
 
 function makeOrtho(pos, up){
@@ -275,6 +283,12 @@ function gizmoClick(e){
     const sx = Math.abs(p.x)>t ? Math.sign(p.x) : 0;
     const sy = Math.abs(p.y)>t ? Math.sign(p.y) : 0;
     const sz = Math.abs(p.z)>t ? Math.sign(p.z) : 0;
+    // грань куба — вид по оси, как цифры 1/3/7: в Blender (Auto Perspective)
+    // это ортография; ребро и угол — обратно в перспективу
+    if(navBlender()){
+      if(Math.abs(sx) + Math.abs(sy) + Math.abs(sz) === 1){ if(!viewOrtho) setViewOrtho(true, true); }
+      else orbitLeavesAutoOrtho();
+    }
     if(sx===0 && sy===0){
       animateView(null, sz>=0 ? 1.5 : -1.5); // TOP/BOTTOM, yaw сохраняем
     } else {
@@ -730,7 +744,24 @@ function surfHas(S, x, y, z){
   const t = wx*S.e[0] + wy*S.e[1] + wz*S.e[2];
   if(t < S.t0 - tol || t > S.t1 + tol) return false;
   const d = Math.hypot(wx - t*S.e[0], wy - t*S.e[1], wz - t*S.e[2]);
-  return d < S.r + tol && d > S.r - S.sag - tol;
+  const r = S.k === 'cone' ? S.r + (S.r2 - S.r) * (t - S.t0) / (S.t1 - S.t0) : S.r;
+  return d < r + tol && d > r - S.sag - tol;
+}
+// радиус поверхности у точки (у конуса — по высоте вдоль оси)
+function surfRad(S, x, y, z){
+  if(S.k !== 'cone') return S.r;
+  const t = (x - S.c[0])*S.e[0] + (y - S.c[1])*S.e[1] + (z - S.c[2])*S.e[2];
+  return S.r + (S.r2 - S.r) * (t - S.t0) / (S.t1 - S.t0);
+}
+// у цилиндра и конуса грань треугольника наклонена к оси как сама
+// поверхность — плоский торец (крышка, дно отверстия), все вершины которого
+// на окружности, не в счёт
+function surfNormalOk(S, nx, ny, nz){
+  if(S.k !== 'cyl' && S.k !== 'cone') return true;
+  const l = Math.hypot(nx, ny, nz);
+  if(!(l > 1e-12)) return true;
+  const want = S.k === 'cone' ? Math.abs(S.r2 - S.r) / Math.hypot(S.t1 - S.t0, S.r2 - S.r) : 0;
+  return Math.abs(Math.abs((nx*S.e[0] + ny*S.e[1] + nz*S.e[2]) / l) - want) < 0.3;
 }
 // Скругления, сделанные до того, как Ctrl+B стал записывать поверхности:
 // узнаём их по жёстким линиям полос. Линии одного скругления параллельны и
@@ -821,13 +852,16 @@ function curvedRegionAt(t){
   // вершины на поверхности, а центр — строго внутри (грань скругления — хорда).
   // Плоская стенка касается цилиндра: её узкие треугольники у линии касания
   // проходили по допуску вершин, но их центр снаружи или ровно на поверхности
-  const inside = (S, x, y, z) => surfDist(S, x, y, z) < S.r - 0.15 * S.sag;
+  const inside = (S, x, y, z) => surfDist(S, x, y, z) < surfRad(S, x, y, z) - 0.15 * S.sag;
   const triOn = u => {
     const o = u*9;
     const cx = (pos[o]+pos[o+3]+pos[o+6])/3, cy = (pos[o+1]+pos[o+4]+pos[o+7])/3, cz = (pos[o+2]+pos[o+5]+pos[o+8])/3;
+    const ux = pos[o+3]-pos[o], uy = pos[o+4]-pos[o+1], uz = pos[o+5]-pos[o+2];
+    const vx = pos[o+6]-pos[o], vy = pos[o+7]-pos[o+1], vz = pos[o+8]-pos[o+2];
+    const nx = uy*vz - uz*vy, ny = uz*vx - ux*vz, nz = ux*vy - uy*vx;
     for(const S of surfs)
       if(surfHas(S, pos[o], pos[o+1], pos[o+2]) && surfHas(S, pos[o+3], pos[o+4], pos[o+5]) && surfHas(S, pos[o+6], pos[o+7], pos[o+8])
-         && inside(S, cx, cy, cz)) return true;
+         && inside(S, cx, cy, cz) && surfNormalOk(S, nx, ny, nz)) return true;
     return false;
   };
   if(!triOn(t)) return null;
@@ -860,6 +894,100 @@ function curvedRegionAt(t){
 // область покраски: всё скругление целиком или плоская область грани
 function paintRegionAt(t){
   return curvedRegionAt(t) || facePatchAt(t).tris;
+}
+// запись круглой поверхности в curvedSurfs (без дублей — повтор истории
+// строит те же тела). Бит в бит с remember_surf (src/doc.rs)
+function rememberSurf(S){
+  const near = (a, b) => Math.abs(a[0]-b[0]) + Math.abs(a[1]-b[1]) + Math.abs(a[2]-b[2]) < 1e-4;
+  const close = (a, b) => Math.abs(a - b) < 1e-6;
+  const round = S.k === 'cyl' || S.k === 'cone';
+  if(!curvedSurfs.some(o => o.k === S.k && close(o.r, S.r) && near(o.c, S.c) && (!S.e || near(o.e, S.e))
+       && (!round || (close(o.t0, S.t0) && close(o.t1, S.t1))) && (S.k !== 'cone' || close(o.r2, S.r2))))
+    curvedSurfs.push(S);
+}
+// круглые грани тела вращения — по участкам профиля (радиус, высота вдоль
+// оси): ровный радиус — цилиндр, наклон — конус; плоские кольца и участки
+// на оси — мимо. Отверстие, конус G,U, Revolve, цилиндр новой модели
+function rememberRevolveSurfs(B, ax, prof, seg){
+  const cs = 1 - Math.cos(Math.PI / seg);
+  // с аргументом pattern тело стоит ещё и в копиях по кругу (zcPatternMats):
+  // поверхность записывается у каждой (как transform_body двигает c и e)
+  const at = [[B, ax]].concat((zcPatternMats || []).map(M => [B.clone().applyMatrix4(M), ax.clone().transformDirection(M)]));
+  for(let k=0;k+1<prof.length;k++){
+    const [r0, h0] = prof[k], [r1, h1] = prof[k+1];
+    if((r0 < 1e-6 && r1 < 1e-6) || Math.abs(h1 - h0) < 1e-6) continue;
+    const sag = Math.max(r0, r1) * cs;
+    for(const [C, e] of at){
+      if(Math.abs(r1 - r0) < 1e-6)
+        rememberSurf({k: 'cyl', c: [C.x, C.y, C.z], e: [e.x, e.y, e.z], r: r0, t0: Math.min(h0, h1), t1: Math.max(h0, h1), sag});
+      else {
+        const [t0, ra, t1, rb] = h0 < h1 ? [h0, r0, h1, r1] : [h1, r1, h0, r0];
+        rememberSurf({k: 'cone', c: [C.x, C.y, C.z], e: [e.x, e.y, e.z], t0, t1, r: ra, r2: rb, sag});
+      }
+    }
+  }
+}
+// круглые грани из записей, которые ещё есть на сетке (get_state): вид,
+// отверстие или выступ, диаметр, ось, начало и длина по треугольникам на ней.
+// Бит в бит с round_faces (src/paint.rs)
+function surfHolds(S, pos, u){
+  const o = u*9;
+  const cx = (pos[o]+pos[o+3]+pos[o+6])/3, cy = (pos[o+1]+pos[o+4]+pos[o+7])/3, cz = (pos[o+2]+pos[o+5]+pos[o+8])/3;
+  const ux = pos[o+3]-pos[o], uy = pos[o+4]-pos[o+1], uz = pos[o+5]-pos[o+2];
+  const vx = pos[o+6]-pos[o], vy = pos[o+7]-pos[o+1], vz = pos[o+8]-pos[o+2];
+  return surfHas(S, pos[o], pos[o+1], pos[o+2]) && surfHas(S, pos[o+3], pos[o+4], pos[o+5]) && surfHas(S, pos[o+6], pos[o+7], pos[o+8])
+    && surfDist(S, cx, cy, cz) < surfRad(S, cx, cy, cz) - 0.15 * S.sag
+    && surfNormalOk(S, uy*vz - uz*vy, uz*vx - ux*vz, ux*vy - uy*vx);
+}
+function roundFacesList(){
+  const pos = mesh.geometry.attributes.position.array, nT = pos.length / 9, out = [];
+  const r3 = (v, n) => v.map(x => +x.toFixed(n));
+  for(const S of curvedSurfs){
+    if(!['cyl', 'cone', 'sph', 'tor'].includes(S.k)) continue;
+    const axial = S.k === 'cyl' || S.k === 'cone';
+    let cnt = 0, tmin = Infinity, tmax = -Infinity, inward = 0;
+    for(let u=0;u<nT;u++){
+      if(!surfHolds(S, pos, u)) continue;
+      cnt++;
+      const o = u*9;
+      for(let k=0;k<3;k++){
+        const w0 = pos[o+k*3]-S.c[0], w1 = pos[o+k*3+1]-S.c[1], w2 = pos[o+k*3+2]-S.c[2];
+        if(axial){
+          const t = w0*S.e[0] + w1*S.e[1] + w2*S.e[2];
+          tmin = t < tmin ? t : tmin; tmax = t > tmax ? t : tmax;
+        }
+      }
+      // грань смотрит к оси (центру) — отверстие
+      const ux = pos[o+3]-pos[o], uy = pos[o+4]-pos[o+1], uz = pos[o+5]-pos[o+2];
+      const vx = pos[o+6]-pos[o], vy = pos[o+7]-pos[o+1], vz = pos[o+8]-pos[o+2];
+      const n = [uy*vz - uz*vy, uz*vx - ux*vz, ux*vy - uy*vx];
+      const m = [(pos[o]+pos[o+3]+pos[o+6])/3 - S.c[0], (pos[o+1]+pos[o+4]+pos[o+7])/3 - S.c[1], (pos[o+2]+pos[o+5]+pos[o+8])/3 - S.c[2]];
+      let rad = m;
+      if(S.k !== 'sph'){
+        const t = m[0]*S.e[0] + m[1]*S.e[1] + m[2]*S.e[2];
+        rad = [m[0] - t*S.e[0], m[1] - t*S.e[1], m[2] - t*S.e[2]];
+      }
+      inward += n[0]*rad[0] + n[1]*rad[1] + n[2]*rad[2];
+    }
+    if(!cnt) continue;
+    const e = {kind: {cyl: 'cylinder', cone: 'cone', sph: 'sphere', tor: 'torus'}[S.k], hole: inward < 0};
+    if(S.k === 'cone'){
+      const rAt = t => S.r + (S.r2 - S.r) * (t - S.t0) / (S.t1 - S.t0);
+      e.diameter1 = +(2 * rAt(tmin)).toFixed(3);
+      e.diameter2 = +(2 * rAt(tmax)).toFixed(3);
+    } else e.diameter = +(2 * S.r).toFixed(3);
+    if(axial){
+      e.center = r3([S.c[0] + S.e[0]*tmin, S.c[1] + S.e[1]*tmin, S.c[2] + S.e[2]*tmin], 3);
+      e.axis = r3(S.e, 4);
+      e.length = +(tmax - tmin).toFixed(3);
+    } else {
+      e.center = r3(S.c, 3);
+      if(S.k === 'tor') e.axis = r3(S.e, 4);
+    }
+    e.triangles = cnt;
+    out.push(e);
+  }
+  return out;
 }
 // Ctrl+B записывает поверхности скругления (сегментов ≥ 2)
 function rememberBevelSurfs(edges, size, segs){
@@ -1063,12 +1191,16 @@ function paintRender(){
 function paintFaces(faces, f){
   if(!(f >= 1 && f <= 8)) throw new Error('filament must be 1…8');
   const res = [];
+  // сетка в цикле не меняется: треугольник каждой краски ищется один раз
+  // (иначе 262 грани plate — 34 тысячи поисков по всей сетке)
+  const at = new Map();
+  const faceOf = pt => { if(!at.has(pt)) at.set(pt, paintFaceAt(pt)); return at.get(pt); };
   for(const fc of faces){
     const t = zcFaceAt(new THREE.Vector3(fc.point[0], fc.point[1], fc.point[2]),
                        new THREE.Vector3(fc.normal[0], fc.normal[1], fc.normal[2]).normalize());
     if(t < 0){ res.push({lost: true}); continue; }
     const set = new Set(paintRegionAt(t));
-    paints = paints.filter(pt => { const u = paintFaceAt(pt); return !(u >= 0 && set.has(u)); });
+    paints = paints.filter(pt => { const u = faceOf(pt); return !(u >= 0 && set.has(u)); });
     if(f > 1) paints.push({p: fc.point.slice(), n: fc.normal.slice(), f});
     res.push({filament: f, triangles: set.size});
   }
@@ -1329,6 +1461,81 @@ function extractEdgesCore(){
 
 // кэш плоской грани с площадным центроидом (для магнита «центр грани»)
 let cachedPatch = null;
+// ---------- круглая грань целиком: наведение, выбор, размеры ----------
+// Треугольник на записанной поверхности (отверстие, цилиндр, конус, шар,
+// скругление) — выбирается вся круглая область, как одна грань. Кэш — по
+// сетке (массив и его версия) и числу записей и жёстких линий
+let roundCache = null;
+function roundFaceAt(t){
+  if(!mesh) return null;
+  const attr = mesh.geometry.attributes.position, pos = attr.array;
+  const fresh = R => R && R.pos === pos && R.ver === attr.version && R.nS === curvedSurfs.length && R.nH === hardEdges.length;
+  if(fresh(roundCache) && roundCache.set.has(t)) return roundCache;
+  const surfs = curvedSurfs.concat(inferredSurfs());
+  if(!surfs.length || !surfs.some(S => surfHolds(S, pos, t))) return null;
+  const tris = curvedRegionAt(t);
+  if(!tris) return null;
+  roundCache = {round: true, tris, set: new Set(tris), pos, ver: attr.version, nS: curvedSurfs.length, nH: hardEdges.length,
+                lines: roundFaceLines(surfs, pos, tris)};
+  return roundCache;
+}
+// строки размеров: по каждой поверхности, на которой лежит часть области
+function roundFaceLines(surfs, pos, tris){
+  const f2 = x => +x.toFixed(2), out = [];
+  for(const S of surfs){
+    const mine = tris.filter(u => surfHolds(S, pos, u));
+    if(!mine.length) continue;
+    let tmin = Infinity, tmax = -Infinity, inward = 0, area = 0;
+    const ang = [];
+    const ax = S.e ? new THREE.Vector3(...S.e) : null;
+    const bu = ax ? (Math.abs(ax.z) < 0.9 ? new THREE.Vector3(0,0,1) : new THREE.Vector3(1,0,0)).cross(ax).normalize() : null;
+    const bv = ax ? ax.clone().cross(bu) : null;
+    for(const u of mine){
+      const o = u*9;
+      for(let k=0;k<3;k++){
+        const w = new THREE.Vector3(pos[o+k*3]-S.c[0], pos[o+k*3+1]-S.c[1], pos[o+k*3+2]-S.c[2]);
+        if(ax){ const t = w.dot(ax); tmin = Math.min(tmin, t); tmax = Math.max(tmax, t); ang.push(Math.atan2(w.dot(bv), w.dot(bu))); }
+      }
+      const A = new THREE.Vector3().fromArray(pos, o), B = new THREE.Vector3().fromArray(pos, o+3), C = new THREE.Vector3().fromArray(pos, o+6);
+      const n = new THREE.Vector3().subVectors(B, A).cross(new THREE.Vector3().subVectors(C, A));
+      area += n.length() / 2;
+      const m = A.add(B).add(C).multiplyScalar(1/3).sub(new THREE.Vector3(...S.c));
+      if(ax) m.addScaledVector(ax, -m.dot(ax));
+      inward += n.dot(m);
+    }
+    // по кругу целиком: наибольший просвет между углами вершин меньше 60°
+    ang.sort((a, b) => a - b);
+    let gap = ang.length ? 2*Math.PI - (ang[ang.length-1] - ang[0]) : 2*Math.PI;
+    for(let i=1;i<ang.length;i++) gap = Math.max(gap, ang[i] - ang[i-1]);
+    const full = gap < Math.PI / 3, hole = inward < 0, L = f2(tmax - tmin);
+    if(S.k === 'cyl'){
+      out.push(!full ? 'Fillet R' + f2(S.r) + ' · ' + L + ' mm'
+        : hole ? 'Hole Ø' + f2(2*S.r) + ' · depth ' + L + ' mm' : 'Cylinder Ø' + f2(2*S.r) + ' · height ' + L + ' mm');
+    } else if(S.k === 'cone'){
+      const rAt = t => S.r + (S.r2 - S.r) * (t - S.t0) / (S.t1 - S.t0);
+      const d1 = f2(2*rAt(tmin)), d2 = f2(2*rAt(tmax));
+      out.push((hole ? (Math.min(d1, d2) < 0.01 ? 'Drill point' : 'Countersink') : 'Cone') + ' Ø' + d1 + ' → Ø' + d2 + ' · ' + L + ' mm');
+    } else if(S.k === 'sph'){
+      out.push(area > 0.9 * 4 * Math.PI * S.r * S.r ? 'Sphere Ø' + f2(2*S.r) : 'Round corner R' + f2(S.r));
+    } else out.push('Fillet R' + f2(S.r));
+  }
+  return [...new Set(out)]; // скругление Ctrl+B и оно же, узнанное по линиям, — одной строкой
+}
+// шапка выбора круглой грани: размеры и что с ней можно сделать
+function showRoundPalette(R){
+  tipHide();
+  const vr = view.getBoundingClientRect();
+  chordHint.innerHTML = CH_GRIP +
+    '<div style="color:var(--text);font-weight:600">' + (R.lines.join('<br>') || 'Round face') + '</div>' +
+    (!hintsChk.checked ? '' :
+    '<div><span class="key">Shift+1…8</span> — paint the whole round face · 1 — clear</div>' +
+    '<div style="opacity:.55">Extrude, offset and bevel work on flat faces</div>' +
+    '<div style="opacity:.55">Esc — deselect</div>');
+  chordHint.style.left = Math.min(lastMX - vr.left + 44, vr.width - 380) + 'px';
+  chordHint.style.top  = Math.min(lastMY - vr.top + 20, vr.height - 150) + 'px';
+  chordHint.hidden = false;
+  clearTimeout(showChordHint._t);
+}
 function facePatchCached(fi){
   if(cachedPatch && cachedPatch.set.has(fi)) return cachedPatch;
   cachedPatch = facePatchAt(fi);
@@ -3021,9 +3228,8 @@ const tapeTool = {
   }
 };
 
-// красное короткое сообщение у курсора
-// Ошибки и предупреждения. Если открыто окно или палитра, блок встаёт над
-// ним той же ширины (места сверху мало — под ним), иначе — у курсора.
+// Ошибки и предупреждения: красный блок сверху карточки правой панели
+// (initCtxCard). Пока карточки нет — над открытым окном или у курсора.
 // Держится 2.8 с
 const WARN_ANCHORS = ['chordHint', 'exPopup', 'circPopup', 'rectPopup', 'linePopup', 'emPopup', 'offPopup', 'bevPopup', 'slicePopup', 'cylPopup', 'holePopup', 'profPopup', 'mirPopup', 'xfPopup', 'shellPopup', 'rotPopup',
   'arrPopup', 'txtPopup', 'divPopup', 'patPopup', 'vpanel', 'popup'];
@@ -3043,11 +3249,13 @@ function warnTip(msg){
 }
 function placeWarn(){
   const box = document.getElementById('warnBox');
+  if(box.parentNode && box.parentNode.id === 'ctxCard') return; // в карточке — на своём месте
   const vr = view.getBoundingClientRect();
   let anchor = null;
   for(const id of WARN_ANCHORS){
     const el = document.getElementById(id);
-    if(el && !el.hidden && el.offsetWidth > 0){ anchor = el.getBoundingClientRect(); break; }
+    // окна в карточке правой панели — не якорь: предупреждение остаётся в 3D-окне
+    if(el && !el.hidden && el.offsetWidth > 0 && view.contains(el)){ anchor = el.getBoundingClientRect(); break; }
   }
   if(anchor){
     box.style.width = anchor.width + 'px';
@@ -3505,8 +3713,12 @@ function bodyBox(pos, tris){
 }
 // треугольники тела через матрицу, координаты до 0.001 мм (как у булевых);
 // у зеркала (det < 0) обход разворачивается — нормали снова наружу
+// До 0.001 мм и дальше во float32, как хранится сама модель: копия, которая
+// ложится на оригинал (зеркало буквы на сетке шрифта), иначе расходилась с
+// ним на 2e-7 мм (7.576 в double против 7.57600021 из сетки) — булева
+// оставляла двойные грани и щели (plate: 20 открытых рёбер)
 function bodyTrisTransformed(pos, tris, M){
-  const flip = M.determinant() < 0, q3 = x => Math.round(x*1000) / 1000, v = new THREE.Vector3(), out = [];
+  const flip = M.determinant() < 0, q3 = x => Math.fround(Math.round(x*1000) / 1000), v = new THREE.Vector3(), out = [];
   for(const t of tris){
     const p = [0, 1, 2].map(k => { v.fromArray(pos, t*9 + k*3).applyMatrix4(M); return new THREE.Vector3(q3(v.x), q3(v.y), q3(v.z)); });
     out.push(flip ? [p[0], p[2], p[1]] : p);
@@ -3666,7 +3878,8 @@ function applyBodyTransform(tris, mats, keep){
       if(S.e){
         const E = new THREE.Vector3(S.e[0], S.e[1], S.e[2]).transformDirection(M);
         T.e = [E.x, E.y, E.z];
-        if(S.k === 'cyl'){ T.t0 = S.t0 * k; T.t1 = S.t1 * k; }
+        if(S.k === 'cyl' || S.k === 'cone'){ T.t0 = S.t0 * k; T.t1 = S.t1 * k; }
+        if(S.k === 'cone') T.r2 = S.r2 * k;
         if(S.k === 'tor'){ T.R = S.R * k; T.h = S.h * k; }
       }
       newSurfs.push(T);
@@ -3679,6 +3892,7 @@ function applyBodyTransform(tris, mats, keep){
   setMeshFromArray(arr);
   cleanupMesh();
   if(openEdgeCount() > 0) healAll();
+  if(usedBool) tidyAfterBool(); // копии срослись — щепки по линии стыка
   hardEdges = newHard;
   paints = newPaints; curvedSurfs = newSurfs;
   restoreGuides(newGuides);
@@ -4622,6 +4836,19 @@ function profileFromLoop(loop){
 }
 // Revolve: профиль в плоскости оси, по одну сторону от неё; точки на оси —
 // полюса. |angle| < 360 — сектор с торцами; знак угла — в какую сторону
+// круглые грани тела вращения из контура (G,O и revolve_profile): профиль
+// (радиус, высота от A вдоль оси) — тем же счётом, что revolveLoopTris, по
+// замкнутому контуру. Бит в бит с revolve_loop_rh (src/solids.rs)
+function revolveLoopSurfs(loop, A, dir, angleDeg, seg){
+  const d = (angleDeg < 0 ? dir.clone().negate() : dir.clone()).normalize();
+  const hr = loop.map(p => { const w = new THREE.Vector3().subVectors(p, A); const h = w.dot(d); w.addScaledVector(d, -h); return {h, w}; });
+  let e1 = null;
+  for(const x of hr) if(x.w.length() > 0.01){ e1 = x.w.clone().normalize(); break; }
+  if(!e1) return;
+  const prof = hr.map(({h, w}) => [Math.max(0, w.dot(e1)), h]);
+  prof.push(prof[0]);
+  rememberRevolveSurfs(A, d, prof, seg);
+}
 function revolveLoopTris(loop, A, dir, angleDeg, seg){
   const d = (angleDeg < 0 ? dir.clone().negate() : dir.clone()).normalize();
   angleDeg = Math.abs(angleDeg);
@@ -5065,12 +5292,15 @@ const profTool = {
     if(this.stage !== 'ready' || !this.tris){ warnTip('Finish the profile' + (this.kind === 'revolve' ? ' and the axis' : this.kind === 'loft' ? 's' : '')); return; }
     const tris = this.tris, op = this.opNow();
     const consume = [...(this.profile.consume || []), ...((this.profile2 && this.profile2.consume) || [])];
+    // круглые грани вращения записываются и тогда, когда окно закрыли, пока считалось
+    const p = this.params(), rev = this.kind === 'revolve' ? [this.profile.loop, this.axis.A.clone(), this.axis.d.clone()] : null;
     this.kill();
     this.busy = true; pf_ok.disabled = true;
     pf_info.style.color = ''; pf_info.textContent = op === 'cut' ? 'Cutting…' : 'Joining…';
     try{ await applyProfileSolid(tris, op, consume); }
     catch(err){ warnTip(err.message); if(activeTool === this) this.preview(true); return; }
     finally{ this.busy = false; }
+    if(rev) revolveLoopSurfs(rev[0], rev[1], rev[2], p.angle, p.segs);
     if(activeTool !== this) return; // окно закрыли, пока считалось: тело уже в модели
     clearEdgeSel();
     setActiveTool(null);
@@ -5239,6 +5469,8 @@ const holeTool = {
     if(this.stage !== 1 || this.busy) return;
     let tris;
     try{ tris = this.build(); }catch(err){ warnTip(err.message); return; }
+    // для записи круглых граней (как MCP add_hole): окно могут закрыть, пока считается
+    const P = this.P.clone(), N = this.n.clone().normalize(), o = this.opts();
     this.kill();
     let res;
     this.busy = true; ho_ok.disabled = true;
@@ -5246,12 +5478,16 @@ const holeTool = {
     try{ res = await zcApplySolidAsync(tris, 'cut'); }
     catch(err){ warnTip('Hole failed here: ' + err.message); if(activeTool === this){ this.draw(); this.ui(); } return; }
     finally{ this.busy = false; }
-    if(activeTool !== this) return; // окно закрыли, пока считалось: отверстие уже в модели
+    // пустой шаг откатывается и тогда, когда окно закрыли, пока считалось
     if(Math.abs(res.volume_change_mm3) < 1e-3){
       undo(true);
       warnTip('Nothing to drill here — the hole is outside the body');
-      this.draw(); this.ui(); return;
+      if(activeTool === this){ this.draw(); this.ui(); }
+      return;
     }
+    rememberRevolveSurfs(P, N, holeProfileRH(o, 0.1 + (o.through ? 0.4 : 0)),
+      o.segments || autoCircSegs(Math.max(o.d / 2, (o.type === 'simple' ? 0 : o.head / 2))));
+    if(activeTool !== this) return; // окно закрыли, пока считалось: отверстие уже в модели
     // следующее отверстие — сразу с центра, размеры в полях остаются
     this.stage = 0; this.P = null;
     this.ui();
@@ -5385,7 +5621,8 @@ const cylTool = {
     const r = this.radius(), h = this.height(), rt = this.topR();
     if(!(r >= 0.1) || Math.abs(h) < 0.1){ warnTip('Set the radius and a height of at least 0.1 mm'); return; }
     const op = this.opNow();
-    const tris = frustumTris(this.C, this.C.clone().addScaledVector(this.n, h), r, rt, this.segs());
+    const A = this.C.clone(), B = this.C.clone().addScaledVector(this.n, h), seg = this.segs();
+    const tris = frustumTris(A, B, r, rt, seg);
     this.kill();
     let res;
     this.busy = true; cyl_ok.disabled = true;
@@ -5393,12 +5630,16 @@ const cylTool = {
     try { res = await zcApplySolidAsync(tris, op); }
     catch(err){ warnTip('Cylinder failed here: ' + err.message); if(activeTool === this){ this.draw(); this.ui(); } return; }
     finally{ this.busy = false; }
-    if(activeTool !== this) return; // окно закрыли, пока считалось: тело уже в модели
+    // пустой шаг откатывается и тогда, когда окно закрыли, пока считалось
     if(Math.abs(res.volume_change_mm3) < 1e-3){
       undo(true);
       warnTip(op === 'cut' ? 'Nothing to cut here — the cylinder is outside the body' : 'Nothing to add — the body is already there');
-      this.draw(); this.ui(); return;
+      if(activeTool === this){ this.draw(); this.ui(); }
+      return;
     }
+    // круглые грани — как у MCP add_frustum
+    rememberRevolveSurfs(A, new THREE.Vector3().subVectors(B, A).normalize(), [[r, 0], [rt, A.distanceTo(B)]], seg);
+    if(activeTool !== this) return; // окно закрыли, пока считалось: тело уже в модели
     // следующий цилиндр — сразу с центра (размеры в полях остаются)
     this.stage = 0; this.C = null; this.h = 0; this.hLock = null; cyl_h.value = '';
     this.ui();
@@ -5409,8 +5650,8 @@ const cylTool = {
 // треугольник отсекается, сечение — одна петля, крышка ушами); если сечение
 // не одна петля (труба, вложенные контуры) — точное вычитание коробки
 // полупространства. Одна функция для окна и MCP cut_plane
-function slicePlaneArray(pos, P, n){
-  const out = planeCut(pos, P, n);
+function slicePlaneArray(pos, P, n, boxOnly){
+  const out = boxOnly ? null : planeCut(pos, P, n);
   if(out) return out;
   const box = new THREE.Box3();
   for(let i=0;i<pos.length;i+=3) box.expandByPoint(new THREE.Vector3(pos[i], pos[i+1], pos[i+2]));
@@ -5426,7 +5667,9 @@ function slicePlaneArray(pos, P, n){
   const body = [];
   for(let i=0;i<pos.length;i+=9)
     body.push([new THREE.Vector3(pos[i],pos[i+1],pos[i+2]), new THREE.Vector3(pos[i+3],pos[i+4],pos[i+5]), new THREE.Vector3(pos[i+6],pos[i+7],pos[i+8])]);
-  return meshBooleanAuto(body, tris, 'subtract');
+  // запасной путь среза (boxOnly) — точной булевой: у boolmesh на плоскости,
+  // совпавшей с гранью, остаются плоские иглы во всю грань
+  return boxOnly ? meshBoolean(body, tris, 'subtract') : meshBooleanAuto(body, tris, 'subtract');
 }
 // применить срез к модели: одна запись истории; линии, оставшиеся в воздухе, убираются
 function applySlice(P, n, snap){
@@ -5437,9 +5680,23 @@ function applySlice(P, n, snap){
   const dv = meshVolumeOf(out) - v0;
   if(dv > -1e-6) throw new Error('the plane does not cut the body — nothing to remove on this side');
   if(snap) pushHistory(snap); else pushUndo();
-  setMeshFromArray(out);
-  weldVertices(0.0015); cleanupMesh();
-  if(openEdgeCount() || nonManifoldEdgeCount()) healAll();
+  const finish = arr => {
+    setMeshFromArray(arr);
+    weldVertices(0.0015); cleanupMesh();
+    if(openEdgeCount() || nonManifoldEdgeCount()) healAll();
+    tidyAfterBool(); // точки среза у вершин — рёбра короче 0.05 мм
+    return openEdgeCount() + nonManifoldEdgeCount();
+  };
+  // planeCut режет сетку сам; плоскость по уже существующей грани (обрезка
+  // заливки по передней стенке полки) оставляла дыры — тогда тот же срез
+  // вычитанием коробки точной булевой, если вышло лучше. Документ — cut_plane
+  const bad = finish(out);
+  if(bad){
+    const keep = mesh.geometry.attributes.position.array.slice();
+    let out2 = null;
+    try{ out2 = slicePlaneArray(pos, P, n, true); }catch(_){}
+    if(!(out2 && out2.length && finish(out2) < bad)) setMeshFromArray(keep);
+  }
   dropAirGuides(pos);
   if(!modified){ modified = true; s_mod.textContent = 'yes'; }
   clearEdgeSel(); deselect(); hidePatch(); ppPatch = null;
@@ -6425,6 +6682,7 @@ const bevelTool = {
             setMeshFromArray(pre);
         }
       }
+      tidyAfterBool(); // щепки точной булевой и BSP, как в bevel_finish
       // Скругление не вправе рвать тело: много рёбер разом (17 по углам
       // полки) давали дыры, а окно молча показывало и принимало результат —
       // выкружки выходили обрывками. Стало хуже, чем до, — OK закрыт
@@ -6483,10 +6741,12 @@ const bevelTool = {
     setMeshFromArray(this.snap.pos);
     restoreGuides(this.snap.guides);
     hardEdges = this.snap.hard.map(h=>({a: h.a.clone(), b: h.b.clone()}));
-    const u0 = undoStack.length, redo0 = redoStack.slice();
+    // копия, а не длина: у полной истории (30) длина не растёт, и обрезка
+    // оставляла промежуточный шаг, теряя самый старый
+    const undo0 = undoStack.slice(), redo0 = redoStack.slice();
     try{
       const r = await bevelFaceOutlines(this.face, size, segs, this.loops);
-      undoStack.length = u0; redoStack = redo0;
+      undoStack.splice(0, undoStack.length, ...undo0); redoStack = redo0;
       if(stale()) return false;
       clearEdgeSel(); hideSelEnds();
       extractEdges();
@@ -6496,7 +6756,7 @@ const bevelTool = {
       bev_info.textContent = (n === 1 ? '1 outline' : n + ' outlines') + ' · ' + Math.abs(r.volume_change_mm3).toFixed(1) + ' mm³ removed';
       return true;
     }catch(err){
-      undoStack.length = Math.min(undoStack.length, u0); redoStack = redo0;
+      undoStack.splice(0, undoStack.length, ...undo0); redoStack = redo0;
       if(stale()) return false;
       setMeshFromArray(this.snap.pos);
       restoreGuides(this.snap.guides);
@@ -8308,6 +8568,10 @@ function facePatchAt(triIdx, reseeded, plane){
         .cross(new THREE.Vector3(pos[o+6]-pos[o], pos[o+7]-pos[o+1], pos[o+8]-pos[o+2]));
       const ar = cx.length();
       if(ar < 1e-9) continue;
+      // щепка, принятая в область как плоская, но повёрнутая поперёк (куб с
+      // конусом: щепка дна у кольца в грани x = 40) — наклоняла плоскость,
+      // дно кармана вставало на 0.001 и складывалось загибом
+      if(Math.abs(cx.dot(n0)) < 0.999 * ar) continue;
       if(cx.dot(n0) < 0) cx.negate();
       nn.add(cx);
       cc.x += ar*(pos[o]+pos[o+3]+pos[o+6])/3; cc.y += ar*(pos[o+1]+pos[o+4]+pos[o+7])/3; cc.z += ar*(pos[o+2]+pos[o+5]+pos[o+8])/3;
@@ -8862,10 +9126,10 @@ function flatFillLoop(loop){
       }
       setMeshFromArray(new Float32Array(keep));
       extractEdges();
-      const n0 = undoStack.length;
+      const undo0 = undoStack.slice(); // копия: у полной истории длина не растёт
       const f = loopFillPieces(loop);
       if(!(f && f.covered && fillLoopAir(f))) fillLoop(loop);
-      undoStack.length = Math.min(undoStack.length, n0); // одна запись истории на всё
+      undoStack.splice(0, undoStack.length, ...undo0); // одна запись истории на всё
       healAll(); // вершины соседей посреди сторон контура — сшить Т-стыки
     }
   }catch(err){
@@ -9644,7 +9908,8 @@ function commitPocketCSG(snap, patchTris, n, depth){
   // сборка по одной петле там сдавалась и оставляла вывернутые ошмётки.
   // Запас 1 мм только СНАРУЖИ; вглубь ровно depth, иначе +20 после -20
   // не сходится
-  const prism = buildPatchPrismRange(snap.pos, patchTris, n, -depth, 1.0);
+  // за контуром воздух — стенки призмы чуть наружу (не в стенку тела)
+  const prism = buildPatchPrismRange(snap.pos, patchTris, n, -depth, 1.0, patchAirWiden(snap.pos, patchTris, n, 0.01));
   try{
     const pos = mesh.geometry.attributes.position.array;
     const bodyTris = [];
@@ -9978,6 +10243,9 @@ async function commitExtrude(){
   }
   await commitExtrudeRun();
   if(pre && !exLive && mesh && undoStack[undoStack.length - 1] === pre){
+    // загиб из контура модели (три точки почти на прямой, карман насквозь
+    // стенки FINAL) — тот же ремонт, что при импорте, если загибов прибавилось
+    if(foldKinds(mesh.geometry.attributes.position.array)[0] > foldKinds(pre.pos)[0]) fixFolds();
     const h0 = meshHealthOf(pre.pos), h1 = meshHealthOf(mesh.geometry.attributes.position.array);
     if(h1.open > h0.open || h1.nm > h0.nm){
       undo(true);
@@ -10064,12 +10332,15 @@ function commitExtrudeRun(){
     // рассчитан на встречные стенки и разрушает корректную сетку, если
     // грань просто опустилась
     cleanupMesh();
-    if(prismClear && extrudeLooksClean(snap.pos, applied, patchArea)){ tidyAfterEdit(); return; }
+    // и без новых загибов: грань куба, вдавленная целиком, — боковые стенки
+    // ложились на соседние грани плёнкой нулевой толщины (объём верный,
+    // 4 загиба); тогда — булева, как у подъёма
+    if(prismClear && extrudeLooksClean(snap.pos, applied, patchArea) && !extrudeAddedFolds(snap.pos)){ tidyAfterEdit(); return; }
     // лечилка ради быстрого пути имеет смысл, только если призма целиком в
     // теле: сквозной вырез в шестерне тратил на неё 2.2 с перед булевой
     if(prismClear){
       healAll();
-      if(extrudeLooksClean(snap.pos, applied, patchArea)){ tidyAfterEdit(); return; }
+      if(extrudeLooksClean(snap.pos, applied, patchArea) && !extrudeAddedFolds(snap.pos)){ tidyAfterEdit(); return; }
     }
     // не сошлось — карман режет соседний материал, нужна булева
     commitPocketCSG(snap, patchTris, n, -applied);
@@ -10132,9 +10403,9 @@ function commitExtrudeRun(){
 // Быстрый путь сложил грани встык (двойная внутренняя грань)? Судим только
 // по чистому снимку: тело уже со складками (карман старым путём, README
 // «Загибы») союз не спасёт — BSP по такой сетке рвал её на 720 дыр
+// хирургия добавила загибы (у модели с загибами — сверх тех, что были)
 function extrudeAddedFolds(snapPos){
-  if(foldedEdgeCount(snapPos) > 0) return false;
-  return foldedEdgeCount(mesh.geometry.attributes.position.array) > 0;
+  return foldedEdgeCount(mesh.geometry.attributes.position.array) > foldedEdgeCount(snapPos);
 }
 function extrudeLooksClean(snapPos, applied, patchArea){
   if(!(patchArea > 0)) return false;
@@ -10169,8 +10440,83 @@ function countBoundaryEdges(){
 function buildPatchPrism(pos, trisIdx, n, h){
   return buildPatchPrismRange(pos, trisIdx, n, 0, h);
 }
-function buildPatchPrismRange(pos, trisIdx, n, hLow, hHigh){
-  const V = o => new THREE.Vector3(pos[o], pos[o+1], pos[o+2]);
+// Сдвиг вершин контура области наружу на eps там, где за ребром контура —
+// воздух (выпуклое ребро тела): стенки призмы сквозного выреза не ложатся в
+// стенки тела, булева не оставляет плёнку нулевой толщины (загибы). Ключ
+// вершины → [dx,dy,dz]; пусто — двигать нечего или треугольник вывернулся.
+// Бит в бит с patch_air_widen (src/face.rs).
+function patchAirWiden(pos, trisIdx, n, eps){
+  const none = new Map(), inPatch = new Set(trisIdx);
+  const K = o => keyOf(pos[o], pos[o+1], pos[o+2]);
+  const P = o => [pos[o], pos[o+1], pos[o+2]];
+  const sub = (a,b) => [a[0]-b[0], a[1]-b[1], a[2]-b[2]];
+  const cross = (a,b) => [a[1]*b[2]-a[2]*b[1], a[2]*b[0]-a[0]*b[2], a[0]*b[1]-a[1]*b[0]];
+  const dot = (a,b) => a[0]*b[0]+a[1]*b[1]+a[2]*b[2];
+  const unit = v => { const l = Math.sqrt(v[0]*v[0]+v[1]*v[1]+v[2]*v[2]); return l > 0 ? [v[0]/l, v[1]/l, v[2]/l] : [0,0,0]; };
+  const N = [n.x, n.y, n.z];
+  const dir = new Map();
+  for(let t=0; t<pos.length/9; t++){
+    if(inPatch.has(t)) continue;
+    for(let e=0;e<3;e++) dir.set(K(t*9+e*3)+'>'+K(t*9+((e+1)%3)*3), t);
+  }
+  const cnt = new Map();
+  for(const t of trisIdx) for(let e=0;e<3;e++){
+    const o1=t*9+e*3, o2=t*9+((e+1)%3)*3, k1=K(o1), k2=K(o2);
+    const ek = k1<k2 ? k1+'|'+k2 : k2+'|'+k1, r = cnt.get(ek);
+    if(r) r.n++; else cnt.set(ek, {n:1, k1, k2, a:P(o1), b:P(o2)});
+  }
+  const B = [...cnt.values()].filter(r => r.n === 1);
+  let any = false;
+  for(const r of B){
+    r.o = unit(cross(sub(r.b, r.a), N));
+    const t = dir.get(r.k2+'>'+r.k1);
+    r.air = false;
+    if(t !== undefined){
+      const p0 = P(t*9), p1 = P(t*9+3), p2 = P(t*9+6);
+      r.air = dot(unit(cross(sub(p1,p0), sub(p2,p0))), r.o) > 0.3;
+    }
+    any = any || r.air;
+  }
+  if(!any) return none;
+  const inc = new Map();
+  const slot = k => { let v = inc.get(k); if(!v){ v = {ins:[], outs:[]}; inc.set(k, v); } return v; };
+  for(const r of B){ slot(r.k2).ins.push(r); slot(r.k1).outs.push(r); }
+  const moved = new Map();
+  for(const [k, v] of inc){
+    if(v.ins.length !== 1 || v.outs.length !== 1) continue;
+    const ri = v.ins[0], ro = v.outs[0];
+    let d;
+    if(ri.air && ro.air){
+      const s = 1 + dot(ri.o, ro.o);
+      if(s < 0.3) continue;
+      const f = eps / s;
+      d = [(ri.o[0]+ro.o[0])*f, (ri.o[1]+ro.o[1])*f, (ri.o[2]+ro.o[2])*f];
+    } else if(ri.air || ro.air){
+      const o = ri.air ? ri.o : ro.o;
+      const fd = ri.air ? unit(sub(ro.b, ro.a)) : unit(sub(ri.a, ri.b));
+      const c = dot(fd, o);
+      if(Math.abs(c) < 0.3) continue;
+      const f = eps / c;
+      d = [fd[0]*f, fd[1]*f, fd[2]*f];
+    } else continue;
+    moved.set(k, d);
+  }
+  const mv = o => { const p = P(o), d = moved.get(K(o)); return d ? [p[0]+d[0], p[1]+d[1], p[2]+d[2]] : p; };
+  for(const t of trisIdx){
+    // щепка поперёк грани (лежит в соседней плоскости — куб с конусом: дно
+    // z = 0 у кольца) и до сдвига не смотрит по N — её не судим
+    const c0 = cross(sub(P(t*9+3), P(t*9)), sub(P(t*9+6), P(t*9)));
+    if(!(dot(c0, N) > 0.1 * Math.sqrt(c0[0]*c0[0] + c0[1]*c0[1] + c0[2]*c0[2]))) continue;
+    const a = mv(t*9), b = mv(t*9+3), c = mv(t*9+6);
+    if(!(dot(cross(sub(b,a), sub(c,a)), N) > 0)) return none;
+  }
+  return moved;
+}
+function buildPatchPrismRange(pos, trisIdx, n, hLow, hHigh, moved){
+  const V = o => {
+    const d = moved && moved.get(keyOf(pos[o], pos[o+1], pos[o+2]));
+    return d ? new THREE.Vector3(pos[o]+d[0], pos[o+1]+d[1], pos[o+2]+d[2]) : new THREE.Vector3(pos[o], pos[o+1], pos[o+2]);
+  };
   const cnt = new Map();
   for(const t of trisIdx) for(let e=0;e<3;e++){
     const o1=t*9+e*3, o2=t*9+((e+1)%3)*3;
@@ -10283,11 +10629,19 @@ function kindLabel(kind){
     : kind;
 }
 function tipAt(e, html){
-  const vr = view.getBoundingClientRect();
-  dragTip.style.left = (e.clientX-vr.left+16)+'px';
-  dragTip.style.top  = (e.clientY-vr.top+12)+'px';
+  // при инструменте или выборе живые значения — в карточке правой панели,
+  // без них (наведение) — у курсора
+  const inCard = !!window.__ctxReady && (ctxToolOn() || ctxSelOn());
+  const home = inCard ? ctxCard : view;
+  if(dragTip.parentNode !== home) home.appendChild(dragTip);
+  if(!inCard){
+    const vr = view.getBoundingClientRect();
+    dragTip.style.left = (e.clientX-vr.left+16)+'px';
+    dragTip.style.top  = (e.clientY-vr.top+12)+'px';
+  }
   dragTip.innerHTML = html;
   dragTip.hidden = false;
+  if(inCard) ctxUpdate();
 }
 function tipHide(){ dragTip.hidden = true; }
 
@@ -11081,6 +11435,17 @@ function finishEdgeMove(){
       }
     }
   }
+  // ребро встало на соседнюю точку — треугольники между ними схлопнулись в
+  // линию и дают рёбра на трёх гранях: чистка, если она их убирает и не
+  // открывает щелей (как move_edge на сервере)
+  if(ed){
+    const nm1 = nonManifoldEdgeCount();
+    if(nm1){
+      const keep = mesh.geometry.attributes.position.array.slice(), o1 = openEdgeCount();
+      cleanupMesh();
+      if(!(nonManifoldEdgeCount() < nm1 && openEdgeCount() <= o1)) setMeshFromArray(keep);
+    }
+  }
   edgeDrag = null; setAxisLock(null); snapDot.visible = false; closeEmPopup();
   tipHide(); normalsFlush(); extractEdges();
 }
@@ -11187,6 +11552,42 @@ function hiSelGroup(g){
       new THREE.LineBasicMaterial({color: C_EDGE}));
     l.renderOrder = 3; scene.add(l); selCardHi.lines.push(l);
   }
+}
+// ---------- рамка выбора ЛКМ (Box Select в Blender) ----------
+// Берёт видимые рёбра модели и линии, целиком попавшие в рамку:
+// 'set' — новый выбор, 'add' — добавить (Shift), 'sub' — убрать (Ctrl)
+let boxDiv = null;
+function boxShow(x0, y0, x1, y1){
+  if(!boxDiv){
+    boxDiv = document.createElement('div');
+    boxDiv.style.cssText = 'position:fixed;border:1px dashed #e8eaee;background:rgba(232,234,238,0.06);pointer-events:none;z-index:50';
+    document.body.appendChild(boxDiv);
+  }
+  Object.assign(boxDiv.style, {left: Math.min(x0, x1) + 'px', top: Math.min(y0, y1) + 'px',
+    width: Math.abs(x1 - x0) + 'px', height: Math.abs(y1 - y0) + 'px', display: 'block'});
+}
+function boxHide(){ if(boxDiv) boxDiv.style.display = 'none'; }
+function boxSelectEdges(x0, y0, x1, y1, mode){
+  const q = quadPos({clientX: x0, clientY: y0});
+  if(!q.is3D) return;
+  const r = canvas.getBoundingClientRect();
+  const lx0 = Math.min(x0, x1) - r.left - q.ox, lx1 = Math.max(x0, x1) - r.left - q.ox;
+  const ly0 = Math.min(y0, y1) - r.top - q.oy, ly1 = Math.max(y0, y1) - r.top - q.oy;
+  const o = {x: 0, y: 0, z: 0};
+  const inBox = P => { projToQuad(P, q.cam, q.w, q.h, o); return o.z < 1 && o.x >= lx0 && o.x <= lx1 && o.y >= ly0 && o.y <= ly1; };
+  const mid = ch => ch.pts.length === 2 ? ch.pts[0].clone().lerp(ch.pts[1], 0.5) : ch.pts[Math.floor(ch.pts.length / 2)];
+  const hits = chains.filter(ch => ch.pts.every(inBox) && !isOccluded(q, mid(ch), mesh));
+  if(exLive) closeExtrude();
+  if(mode === 'set'){
+    clearEdgeSel(); deselect(); hidePatch(); ppPatch = null; ppParts = null;
+  }
+  let last = null;
+  for(const ch of hits){
+    const on = edgeSel.some(s => s.key === edgeSelKey(ch));
+    if(mode === 'sub' ? on : !on){ toggleEdgeSel(ch); last = ch; }
+  }
+  if(edgeSel.length) showEdgePalette(last || hits[hits.length - 1] || chains.find(c => edgeSel.some(s => s.key === edgeSelKey(c))));
+  else hideChordHint();
 }
 function showEdgePalette(ch){
   unhiSelGroup();
@@ -11408,12 +11809,18 @@ function takeSnapshot(){
     guides: guides.map(g=>({a: g.a.clone(), b: g.b.clone(), noExt: g.noExt, curve: g.curve})),
     hard: hardEdges.map(h=>({a: h.a.clone(), b: h.b.clone()})),
     sketches: JSON.parse(JSON.stringify(textSketches)),
-    paints: paints.map(pt => ({p: pt.p.slice(), n: pt.n.slice(), f: pt.f}))
+    paints: paints.map(pt => ({p: pt.p.slice(), n: pt.n.slice(), f: pt.f})),
+    // круглые поверхности откатываются вместе с сеткой (поворот тела меняет их c/e)
+    surfs: JSON.parse(JSON.stringify(curvedSurfs))
   };
 }
 let redoStack = [];
+// сколько шагов записано за всё время: история держит 30, у полной длина не
+// растёт — «был ли шаг» судим по счётчику (FINAL после импорта — 30 шагов)
+let undoPushes = 0;
 // любое новое действие пишет историю и обнуляет ветку повтора
 function pushHistory(snap){
+  undoPushes++;
   undoStack.push(snap);
   if(undoStack.length>30) undoStack.shift();
   redoStack = [];
@@ -11427,6 +11834,8 @@ function applySnapshot(s){
   restoreGuides(s.guides || []);
   textSketches = JSON.parse(JSON.stringify(s.sketches || []));
   paints = (s.paints || []).map(pt => ({p: pt.p.slice(), n: pt.n.slice(), f: pt.f}));
+  // снимок без surfs (base старого проекта) — текущие остаются, как было
+  if(Array.isArray(s.surfs)) curvedSurfs = JSON.parse(JSON.stringify(s.surfs));
   deselect(); closePopup(); tipHide(); hidePatch(); ppPatch=null;
   extractEdges();
 }
@@ -11463,13 +11872,13 @@ function snapToJSON(s){
   return JSON.stringify({pos: f32ToB64(s.pos instanceof Float32Array ? s.pos : new Float32Array(s.pos)),
     anchors: (s.anchors || []).map(a => ({pos: zcV(a.pos), bend: a.bend ? {pts0: a.bend.pts0.map(zcV), t: a.bend.t, j: a.bend.j} : null})),
     guides: (s.guides || []).map(g => ({a: zcV(g.a), b: zcV(g.b), noExt: g.noExt, curve: g.curve})),
-    hard: (s.hard || []).map(h => ({a: zcV(h.a), b: zcV(h.b)})), sketches: s.sketches || [], paints: s.paints || []});
+    hard: (s.hard || []).map(h => ({a: zcV(h.a), b: zcV(h.b)})), sketches: s.sketches || [], paints: s.paints || [], surfs: s.surfs});
 }
 function snapFromJSON(o){
   return {pos: b64ToF32(o.pos),
     anchors: o.anchors.map(a => ({pos: zcVV(a.pos), bend: a.bend ? {pts0: a.bend.pts0.map(zcVV), t: a.bend.t, j: a.bend.j} : null})),
     guides: o.guides.map(g => ({a: zcVV(g.a), b: zcVV(g.b), noExt: g.noExt, curve: g.curve})),
-    hard: o.hard.map(h => ({a: zcVV(h.a), b: zcVV(h.b)})), sketches: o.sketches, paints: o.paints || []};
+    hard: o.hard.map(h => ({a: zcVV(h.a), b: zcVV(h.b)})), sketches: o.sketches, paints: o.paints || [], surfs: o.surfs};
 }
 // История шагов на каждом шаге отмены (zcHistAt) живёт в памяти, ключ —
 // объект снимка; после перезагрузки снимки новые, и отмена дальше
@@ -11961,6 +12370,12 @@ async function rebuild(){
   textSketches = [];
   hardEdges = [];
   paints = []; curvedSurfs = []; // новая модель — покраска старой не переносится
+  // круглая грань цилиндра и шар — записями, как у отверстий
+  if(!(engine === 'csg' && shape === 'wheel' && HAS_SERVER)){
+    const r = clampN(p.dia, 2, 400) / 2;
+    if(shape === 'cylinder') rememberRevolveSurfs(new THREE.Vector3(r, r, 0), new THREE.Vector3(0, 0, 1), [[r, 0], [r, clampN(+cyh.value, 0.5, 400)]], autoCircSegs(r));
+    else if(shape === 'sphere') rememberSurf({k: 'sph', c: [r, r, r], r, sag: r * (1 - Math.cos(Math.PI / 16)) * 1.5});
+  }
   modified = false; s_mod.textContent = 'no';
   undoStack = []; // новая серверная модель — новая точка отсчёта
   extractEdges();
@@ -12120,6 +12535,9 @@ function sessionPushSoon(){
 function sessionBusy(){
   // посреди инструмента или ввода чужую версию не подсовываем — подождём
   if(activeTool || lineMode || circleMode || pointMode) return true;
+  // идёт команда агента (async: булева в потоке) — чужой сеанс посреди неё
+  // подменял модель, и ответ команды считался по чужой сетке
+  if(zcCmdDepth || zcReplaying) return true;
   const ae = document.activeElement;
   return !!(ae && (ae.tagName === 'INPUT' || ae.tagName === 'TEXTAREA'));
 }
@@ -12339,6 +12757,21 @@ function importSTL(buf, name){
   importMeshArray(parseSTLAny(buf), name);
 }
 // сетка из файла (STL, 3MF) — новая модель без линий и точек, Ctrl+Z вернёт прежнюю
+// Замкнутая чужая сетка (Blender) после округления до 0.001 мм: почти
+// плоские треугольники становятся нулевыми, чистка их выбрасывает, и вдоль
+// бывшего ребра остаются Т-стыки и трещины (полка v27 из Blender: 1352
+// открытых ребра). Весь ремонт healAll; не стало лучше — откат.
+// Документ — import_mesh в src/doc.rs
+function healImportCracks(){
+  const bad0 = openEdgeCount() + nonManifoldEdgeCount();
+  if(!bad0) return;
+  const keep = mesh.geometry.attributes.position.array.slice();
+  healAll();
+  if(openEdgeCount() + nonManifoldEdgeCount() >= bad0) setMeshFromArray(keep);
+}
+// треугольник, сложенный на соседа в той же плоскости (загиб из файла), —
+// переворот ребра; берём, если загибов меньше, сетка не хуже и объём тот же.
+// Бит в бит с import_mesh (src/doc.rs)
 function importMeshArray(raw, name){
   if(!raw.length || raw.length % 9 !== 0 || raw.some(v => !isFinite(v))){
     alert('Cannot import: no valid triangles in ' + (name || 'the file'));
@@ -12359,6 +12792,8 @@ function importMeshArray(raw, name){
   restoreGuides([]); clearAnchors(); curveSeq = 0; hardEdges = []; paints = []; curvedSurfs = [];
   cleanupMesh();
   tidySlivers();   // в чужих сетках щепки обычное дело
+  healImportCracks();
+  fixFolds();
   modified = true; s_mod.textContent = 'yes';
   extractEdges();
   // камера на модель
@@ -12787,13 +13222,13 @@ function quadPos(e){
   const x=e.clientX-r.left, y=e.clientY-r.top;
   const inside = x>=0 && y>=0 && x<r.width && y<r.height;
   if(!quadChk.checked)
-    return {mx:x, my:y, w:r.width, h:r.height, cam:persp, ox:0, oy:0, is3D:true, inside};
+    return {mx:x, my:y, w:r.width, h:r.height, cam:mainCam(), ox:0, oy:0, is3D:true, inside};
   const w=r.width/2, h=r.height/2;
   const right = x>=w, bottom = y>=h;
-  const cam = (!right && !bottom) ? persp : (right && !bottom) ? orthoX
+  const cam = (!right && !bottom) ? mainCam() : (right && !bottom) ? orthoX
             : (!right && bottom) ? orthoY : orthoZ;
   return {mx: x-(right?w:0), my: y-(bottom?h:0), w, h, cam,
-          ox: right?w:0, oy: bottom?h:0, is3D: cam===persp, inside};
+          ox: right?w:0, oy: bottom?h:0, is3D: cam===mainCam(), inside};
 }
 function projToQuad(v, cam, w, h, out){
   const p = v.clone().project(cam);
@@ -13411,6 +13846,7 @@ window.addEventListener('keydown', e=>{
     if(activeTool === bevelTool){ setActiveTool(null); return; }
     const mesheEdges = edgeSel.filter(x=>!x.isGuide);
     if(!mesheEdges.length && ppPatch){ // грань: фаска по её контурам
+      if(ppPatch.round){ warnTip('This is a round face — select its edges to bevel them'); return; }
       if(ppParts && ppParts.length > 1){ warnTip('Select one face to bevel its outline'); return; }
       hideChordHint();
       bevelTool.edges = []; bevelTool.face = ppPatch.tris[0];
@@ -13582,6 +14018,16 @@ window.addEventListener('keydown', e=>{
       try{ paintSelectedFaces(+dm[1]); }catch(err){ warnTip(err.message); }
       return;
     }
+  }
+  // круглая грань выбрана — плоские команды (E, O, B, K, F, Del, Ctrl+B,
+  // Ctrl+I) к ней не применимы: подсказка вместо падения на ppPatch.normal
+  if(ppPatch && ppPatch.round && !e.altKey && document.activeElement.tagName !== 'INPUT'
+     && (['KeyE', 'KeyO', 'KeyB', 'KeyK', 'KeyF', 'KeyI', 'Delete', 'Backspace'].includes(e.code))
+     && !(['KeyI'].includes(e.code) && !(e.ctrlKey || e.metaKey))
+     && !(e.code === 'KeyB' && (e.ctrlKey || e.metaKey) && edgeSel.length)){
+    e.preventDefault();
+    warnTip('This is a round face — extrude, offset and bevel work on flat faces; Shift+1…8 paints it');
+    return;
   }
   // K — выбранную грань на стол (вся модель поворачивается, грань ложится на XY)
   if(e.code === 'KeyK' && !e.ctrlKey && !e.altKey && !e.metaKey && !chordG && !activeTool && !exLive
@@ -13888,7 +14334,7 @@ canvas.addEventListener('pointerdown', e=>{
   // только когда кликом ВЫБРАН другой объект (см. развязки кликов ниже).
   // Ctrl+ЛКМ мимо выдавливаемой грани — временная орбита (на грани — Cut)
   if(exLive && e.button === 0 && e.ctrlKey && q.is3D){
-    drag = {x: e.clientX, y: e.clientY, b: 1};
+    drag = {x: e.clientX, y: e.clientY, b: 1, lmb: true};
     try{ canvas.setPointerCapture(e.pointerId); }catch(_){}
     return;
   }
@@ -13917,7 +14363,7 @@ canvas.addEventListener('pointerdown', e=>{
   if((e.button === 2 || e.button === 1 || (e.button === 0 && e.ctrlKey))
      && (pointMode || circleMode || lineMode || textMode || activeTool) && q.is3D
      && !(activeTool && activeTool.wantsCtrlClick && activeTool.wantsCtrlClick())){
-    drag = {x: e.clientX, y: e.clientY, b: e.button === 0 ? 1 : e.button};
+    drag = {x: e.clientX, y: e.clientY, b: e.button === 0 ? 1 : e.button, lmb: e.button === 0};
     try{ canvas.setPointerCapture(e.pointerId); }catch(_){}
     return;
   }
@@ -14143,6 +14589,11 @@ canvas.addEventListener('pointerdown', e=>{
 });
 canvas.addEventListener('pointerup', e=>{
   if(activeTool && activeTool.up && activeTool.up(e)){ drag = null; return; }
+  if(drag && drag.boxOn){ // рамка: Shift — добавить, Ctrl — убрать (как в Blender)
+    const s0 = drag.s; drag = null; boxHide();
+    boxSelectEdges(s0.x, s0.y, e.clientX, e.clientY, e.shiftKey ? 'add' : (e.ctrlKey || e.metaKey) ? 'sub' : 'set');
+    return;
+  }
   if(circleMode && circleCenter && circleDown){
     // тянули от центра и отпустили — круг ставится сразу, а не ждёт клика
     const moved = Math.hypot(e.clientX-circleDown.x, e.clientY-circleDown.y) > 4;
@@ -14189,7 +14640,12 @@ canvas.addEventListener('pointerup', e=>{
     if(f){
       if(exLive) closeExtrude(); // выбрана другая грань — окно закрывается
       clearEdgeSel(); deselect(); // грань снимает выбор рёбер и точки
-      if(e.ctrlKey && ppPatch && ppParts && ppParts.length){
+      const rf = roundFaceAt(f.faceIndex);
+      if(rf){ // круглая грань — вся целиком, мультивыбора у неё нет
+        ppPatch = rf; ppParts = [rf];
+        showPatch(rf, C_SEL); showRoundPalette(rf);
+      } else {
+      if(e.ctrlKey && ppPatch && !ppPatch.round && ppParts && ppParts.length){
         // Ctrl+клик: собрать несколько областей ОДНОЙ плоскости (FreeCAD);
         // повторный Ctrl+клик по выбранной области снимает её
         const k = ppParts.findIndex(p=>p.set.has(f.faceIndex));
@@ -14209,6 +14665,7 @@ canvas.addEventListener('pointerup', e=>{
       ppPatch = compositeParts();
       showPatch(ppPatch, C_SEL);
       showFacePalette();
+      }
     } else if(!exLive){ // пустой клик при открытом окне ничего не трогает
       deselect(); clearEdgeSel(); hideChordHint();
       hidePatch(); ppPatch = null;
@@ -14512,14 +14969,28 @@ canvas.addEventListener('pointermove', e=>{
     return;
   }
   if(drag){
+    if(!drag.s) drag.s = {x: drag.x, y: drag.y}; // точка нажатия — угол рамки
     const dx=e.clientX-drag.x, dy=e.clientY-drag.y; drag.x=e.clientX; drag.y=e.clientY;
-    if(drag.b===2){
-      const dir = new THREE.Vector3().subVectors(camTarget, persp.position).normalize();
-      const right = new THREE.Vector3().crossVectors(dir, persp.up).normalize();
-      const upv = new THREE.Vector3().crossVectors(right, dir);
-      camTarget.addScaledVector(right, -dx*camDist*0.0015);
-      camTarget.addScaledVector(upv, dy*camDist*0.0015);
-    } else {
+    // Blender: ЛКМ-перетаскивание — рамка выбора (Box Select)
+    if(navBlender() && drag.b === 0 && !drag.lmb && !activeTool && !lineMode && !pointMode && !circleMode
+       && !textMode && !divCtx && !exLive){
+      if(drag.boxOn || Math.hypot(e.clientX - drag.s.x, e.clientY - drag.s.y) > 4){
+        drag.boxOn = true; drag.click = null;
+        boxShow(drag.s.x, drag.s.y, e.clientX, e.clientY);
+      }
+      return;
+    }
+    // Blender: СКМ — вращение, Shift+СКМ — сдвиг, Ctrl+СКМ — приближение;
+    // ЛКМ — только выбор, ПКМ камеру не трогает. Классика: ЛКМ/СКМ —
+    // вращение, ПКМ — сдвиг. Ctrl+ЛКМ в инструментах — временная орбита
+    let mode;
+    if(drag.lmb) mode = 'orbit';
+    else if(navBlender()) mode = drag.b === 1 ? (e.shiftKey ? 'pan' : e.ctrlKey ? 'zoom' : 'orbit') : null;
+    else mode = drag.b === 2 ? 'pan' : 'orbit';
+    if(mode === 'pan') camPanBy(dx, dy);
+    else if(mode === 'zoom') camDist = Math.max(CAM_MIN_DIST, Math.min(camFarLimit(), camDist * (1 + dy * 0.005)));
+    else if(mode === 'orbit'){
+      if(dx || dy) orbitLeavesAutoOrtho();
       yaw -= dx*0.01;
       pitch = Math.max(-1.5, Math.min(1.5, pitch + dy*0.01));
     }
@@ -14781,7 +15252,7 @@ canvas.addEventListener('pointermove', e=>{
     const f = raycastFace(q);
     if(f){
       if(!(ppPatch && ppPatch.set.has(f.faceIndex))) // выбранную не перекрашиваем
-        showHoverPatch(facePatchCached(f.faceIndex));
+        showHoverPatch(roundFaceAt(f.faceIndex) || facePatchCached(f.faceIndex));
       tipHide();
       return;
     }
@@ -14811,6 +15282,13 @@ canvas.addEventListener('dblclick', e=>{
     return;
   }
   const hf = raycastFace(q);
+  const rf = hf ? roundFaceAt(hf.faceIndex) : null;
+  if(rf){ // круглая грань — вся целиком
+    clearEdgeSel(); deselect();
+    ppPatch = rf; ppParts = [rf];
+    showPatch(rf, C_SEL); showRoundPalette(rf);
+    return;
+  }
   if(hf){
     clearEdgeSel(); deselect();
     ppPatch = facePatchCached(hf.faceIndex);
@@ -14820,11 +15298,23 @@ canvas.addEventListener('dblclick', e=>{
   }
 });
 canvas.addEventListener('contextmenu', e=>e.preventDefault());
+// средняя кнопка — камера: без автопрокрутки браузера (кружок со стрелками)
+canvas.addEventListener('mousedown', e=>{ if(e.button === 1) e.preventDefault(); });
 canvas.addEventListener('wheel', e=>{
   const q = quadPos(e);
   if(!q.inside) return;
   e.preventDefault();
   const k = 1+Math.sign(e.deltaY)*0.1;
+  if(q.is3D && navBlender()){
+    // Blender: колесо — к центру вида, Ctrl+колесо — сдвиг влево/вправо,
+    // Shift+колесо — вверх/вниз (Shift превращает колесо в горизонтальное
+    // в Chrome: тогда шаг в deltaX)
+    const d = Math.sign(e.deltaY || e.deltaX);
+    if(e.ctrlKey) camPanBy(-d * 40, 0);
+    else if(e.shiftKey) camPanBy(0, -d * 40);
+    else camDist = Math.max(CAM_MIN_DIST, Math.min(camFarLimit(), camDist * (1 + d * 0.1)));
+    return;
+  }
   if(q.is3D){
     // приближение к точке под курсором (как Fusion/SketchUp): она остаётся
     // под курсором, центр вращения едет к ней — так подходят к мелкому углу,
@@ -14921,14 +15411,14 @@ function loop(t){
   }
 
   if(quadChk.checked){
-    persp.aspect = hw/hh; persp.updateProjectionMatrix();
-    renderViewport(persp,  0,  hh, hw, hh, VIEW_GRIDS.persp); // 3D — слева сверху
+    persp.aspect = hw/hh; persp.updateProjectionMatrix(); syncOrthoMain(hw/hh);
+    renderViewport(mainCam(),  0,  hh, hw, hh, VIEW_GRIDS.persp); // 3D — слева сверху
     renderViewport(orthoX, hw, hh, hw, hh, VIEW_GRIDS.ox);    // +X — справа сверху
     renderViewport(orthoY, 0,  0,  hw, hh, VIEW_GRIDS.oy);    // +Y — слева снизу
     renderViewport(orthoZ, hw, 0,  hw, hh, VIEW_GRIDS.oz);    // +Z — справа снизу
   } else {
-    persp.aspect = w/h; persp.updateProjectionMatrix();
-    renderViewport(persp, 0, 0, w, h, VIEW_GRIDS.persp);      // одно 3D на всё
+    persp.aspect = w/h; persp.updateProjectionMatrix(); syncOrthoMain(w/h);
+    renderViewport(mainCam(), 0, 0, w, h, VIEW_GRIDS.persp);  // одно 3D на всё
   }
   { // ViewCube поверх 3D-окна
     const g = gizmoCssRect();
@@ -14991,6 +15481,141 @@ function applyHints(){
 }
 hintsChk.addEventListener('change', applyHints);
 applyHints();
+// ---------- карточка контекста в правой панели ----------
+// Палитры выбора (#chordHint), координаты вершины (#vpanel), строка
+// инструмента (#lnb/#txb/#toolb) и живые значения (#dragTip) живут в
+// карточке сверху панели, а не плавают над моделью. Пока карточка занята
+// (инструмент или выбор), настройки под ней спрятаны; пусто — настройки
+const ctxCard = document.getElementById('ctxCard'), ctxTool = document.getElementById('ctxTool');
+const ctxTitle = document.getElementById('ctxTitle'), ctxWarn = document.getElementById('warnBox');
+let ctxSettings = null;
+// окна параметров инструментов: живут в карточке, а не над моделью
+const CTX_POPUPS = ['popup','divPopup','rotPopup','bevPopup','arrPopup','emPopup','linePopup','shellPopup',
+  'mirPopup','xfPopup','profPopup','holePopup','cylPopup','patPopup','texPopup','slicePopup','rectPopup',
+  'circPopup','offPopup','txtPopup','exPopup'].map(id => document.getElementById(id)).filter(Boolean);
+function ctxToolOn(){ return [lnb, txb, toolb, ...CTX_POPUPS].some(el => el && !el.hidden); }
+function ctxSelOn(){ return !chordHint.hidden || !vpanel.hidden; }
+function ctxUpdate(){
+  const tool = ctxToolOn(), selOn = ctxSelOn();
+  const live = (!dragTip.hidden && dragTip.parentNode === ctxCard) || (!ctxWarn.hidden && ctxWarn.parentNode === ctxCard);
+  const on = tool || selOn;
+  // пишем только перемены: запись того же hidden — снова мутация, и
+  // наблюдатель крутился бы без конца (вкладка зависала)
+  if(ctxCard.hidden !== !(on || live)) ctxCard.hidden = !(on || live);
+  const title = tool ? 'Tool' : 'Selection';
+  if(ctxTitle.textContent !== title) ctxTitle.textContent = title;
+  if(ctxSettings && ctxSettings.hidden !== on) ctxSettings.hidden = on;
+}
+(function initCtxCard(){
+  const panel = document.getElementById('panel');
+  // настройки — всё, что ниже карточки, одним блоком
+  ctxSettings = document.createElement('div');
+  ctxSettings.id = 'settings';
+  while(ctxCard.nextSibling) ctxSettings.appendChild(ctxCard.nextSibling);
+  panel.appendChild(ctxSettings);
+  for(const el of [lnb, txb, toolb]) if(el) ctxTool.appendChild(el);
+  for(const el of [chordHint, vpanel]) ctxCard.appendChild(el);
+  for(const el of CTX_POPUPS){ el.classList.add('tpop'); ctxCard.appendChild(el); }
+  // предупреждения — сразу под заголовком карточки, над окном инструмента
+  ctxTitle.after(ctxWarn);
+  new MutationObserver(ctxUpdate).observe(ctxCard, {subtree: true, attributes: true, attributeFilter: ['hidden']});
+  ctxUpdate();
+  window.__ctxReady = true;
+})();
+// ---------- навигация как в Blender (по умолчанию) или классическая ----------
+const navChk = document.getElementById('navBlender');
+try{ navChk.checked = localStorage.getItem('zc_nav') !== 'classic'; }catch(_){}
+function navBlender(){ return !navChk || navChk.checked; }
+function applyNav(){
+  const hud = document.getElementById('hud3d');
+  if(hud) hud.innerHTML = navBlender()
+    ? '<b>3D' + (viewOrtho ? ' ortho' : '') + '</b> · MMB orbit · Shift+MMB pan · Ctrl+MMB / wheel zoom · numpad 1 3 7 views · 5 ortho · Home all · Ctrl+Z undo'
+    : '<b>3D' + (viewOrtho ? ' ortho' : '') + '</b> · LMB orbit · click edge — point · wheel zoom · RMB pan · Ctrl+Z undo';
+  try{ localStorage.setItem('zc_nav', navBlender() ? 'blender' : 'classic'); }catch(_){}
+}
+navChk.addEventListener('change', applyNav);
+applyNav();
+// ортографическая камера 3D-окна: там же, где перспективная, но отодвинута
+// назад на размер сцены (ближняя плоскость не срезает деталь при сильном
+// приближении); высота кадра — как у перспективы на расстоянии camDist
+function syncOrthoMain(aspect){
+  if(!viewOrtho) return;
+  const hh = camDist * Math.tan(persp.fov * Math.PI / 360), back = sceneSpan() * 2;
+  orthoMain.left = -hh * aspect; orthoMain.right = hh * aspect; orthoMain.top = hh; orthoMain.bottom = -hh;
+  orthoMain.near = 0.1; orthoMain.far = back * 2 + camDist * 3;
+  const dir = new THREE.Vector3().subVectors(persp.position, camTarget).normalize();
+  orthoMain.position.copy(camTarget).addScaledVector(dir, camDist + back);
+  orthoMain.lookAt(camTarget);
+  orthoMain.updateProjectionMatrix();
+  orthoMain.updateMatrixWorld(true);
+}
+function setViewOrtho(on, auto){
+  viewOrtho = on; viewOrthoAuto = on && !!auto;
+  applyNav();
+}
+// вращение мышью или 2/4/6/8 после вида 1/3/7 — обратно в перспективу
+function orbitLeavesAutoOrtho(){ if(viewOrtho && viewOrthoAuto) setViewOrtho(false); }
+// сдвиг вида на (dx, dy) пикселей мыши — как ПКМ классики и Shift+СКМ Blender
+function camPanBy(dx, dy){
+  const dir = new THREE.Vector3().subVectors(camTarget, persp.position).normalize();
+  const right = new THREE.Vector3().crossVectors(dir, persp.up).normalize();
+  const upv = new THREE.Vector3().crossVectors(right, dir);
+  camTarget.addScaledVector(right, -dx*camDist*0.0015);
+  camTarget.addScaledVector(upv, dy*camDist*0.0015);
+}
+// показать коробку целиком (Home — всё, «.» цифрового блока — выбранное)
+function camFrameBox(box){
+  if(box.isEmpty()) return;
+  const r = Math.max(0.5, box.getSize(new THREE.Vector3()).length() / 2);
+  camTarget.copy(box.getCenter(new THREE.Vector3()));
+  camDist = Math.max(CAM_MIN_DIST, Math.min(camFarLimit(), r / Math.sin(persp.fov * Math.PI / 360) * 1.1));
+  orthoFit = Math.max(5, Math.min(400, r * 1.1));
+  updateOrthoFrusta();
+}
+function camFrameAll(){
+  if(!mesh) return;
+  camFrameBox(new THREE.Box3().setFromBufferAttribute(mesh.geometry.attributes.position));
+}
+function camFrameSelected(){
+  const box = new THREE.Box3(), pos = mesh ? mesh.geometry.attributes.position.array : null;
+  if(ppPatch && pos) for(const t of ppPatch.tris) for(let k=0;k<3;k++) box.expandByPoint(new THREE.Vector3().fromArray(pos, t*9+k*3));
+  for(const c of edgeSel) for(const p of (c.pts || [])) box.expandByPoint(p);
+  if(sel && sel.pos) box.expandByPoint(sel.pos);
+  if(selAnchor && selAnchor.pos) box.expandByPoint(selAnchor.pos);
+  if(box.isEmpty()) return camFrameAll();
+  if(box.getSize(new THREE.Vector3()).length() < 1) box.expandByScalar(2); // точка — окрестность 2 мм
+  camFrameBox(box);
+}
+// цифровой блок как в Blender: 1 спереди, 3 справа, 7 сверху (Ctrl — с
+// обратной стороны), 9 — напротив, 2/4/6/8 — поворот на 15° (Ctrl — сдвиг),
+// +/− — приближение, «.» — выбранное, Home — всё. Пока инструмент ждёт
+// число (выдавливание, перенос), цифры уходят в поле, а не в вид
+window.addEventListener('keydown', e => {
+  if(!navBlender()) return;
+  const t = document.activeElement && document.activeElement.tagName;
+  if(t === 'INPUT' || t === 'TEXTAREA' || e.altKey || e.metaKey) return;
+  const isHome = e.code === 'Home';
+  if(!isHome && !/^Numpad/.test(e.code)) return;
+  if(exLive || edgeDrag || dragPt || offLive || placing || divCtx || activeTool || lineMode || textMode || circleMode || pointMode) return;
+  const step = Math.PI / 12, ctrl = e.ctrlKey;
+  const views = {Numpad1: ctrl ? [Math.PI/2, 0] : [-Math.PI/2, 0], Numpad3: ctrl ? [Math.PI, 0] : [0, 0],
+                 Numpad7: ctrl ? [-Math.PI/2, -1.5] : [-Math.PI/2, 1.5]};
+  let done = true;
+  const orbit = (y1, p1) => { orbitLeavesAutoOrtho(); animateView(y1, p1); };
+  if(isHome) camFrameAll();
+  else if(views[e.code]){ if(!viewOrtho) setViewOrtho(true, true); animateView(...views[e.code]); }
+  else if(e.code === 'Numpad9'){ if(!viewOrtho) setViewOrtho(true, true); animateView(yaw + Math.PI, Math.max(-1.5, Math.min(1.5, -pitch))); }
+  else if(e.code === 'Numpad5') setViewOrtho(!viewOrtho, false);
+  else if(e.code === 'Numpad4') ctrl ? camPanBy(-40, 0) : orbit(yaw - step, pitch);
+  else if(e.code === 'Numpad6') ctrl ? camPanBy(40, 0) : orbit(yaw + step, pitch);
+  else if(e.code === 'Numpad8') ctrl ? camPanBy(0, -40) : orbit(yaw, Math.min(1.5, pitch + step));
+  else if(e.code === 'Numpad2') ctrl ? camPanBy(0, 40) : orbit(yaw, Math.max(-1.5, pitch - step));
+  else if(e.code === 'NumpadAdd') camDist = Math.max(CAM_MIN_DIST, camDist / 1.2);
+  else if(e.code === 'NumpadSubtract') camDist = Math.min(camFarLimit(), camDist * 1.2);
+  else if(e.code === 'NumpadDecimal') camFrameSelected();
+  else done = false;
+  if(done){ e.preventDefault(); e.stopImmediatePropagation(); }
+}, true);
 document.getElementById('stl').addEventListener('click', ()=>exportAs('stl'));
 document.getElementById('x_3mf').addEventListener('click', ()=>exportAs('3mf'));
 document.getElementById('x_glb').addEventListener('click', ()=>exportAs('glb'));
@@ -17243,6 +17868,10 @@ function geomWorkerReady(){
   };
   return true;
 }
+// загрузка zc_core.wasm при старте (setRustCore(true) ниже): задача в поток
+// уходит после неё, иначе первая булева ушла бы с rust: false и молча
+// посчиталась бы exact. Порядок задач тот же — все ждут один промис
+let rustCoreReady = null;
 // fn — функция ядра (geom.js) над копией сетки pos; ответ — {arr, ret}.
 // extra.tris ([[V,V,V]…]) уходит Float64: в Float32 точки тела сдвинулись бы
 function geomRun(fn, pos, extra = {}){
@@ -17262,7 +17891,11 @@ function geomRun(fn, pos, extra = {}){
       extra.tris.forEach((tri, i) => { for(let j=0;j<3;j++) t.set([tri[j].x, tri[j].y, tri[j].z], i*9 + j*3); });
       msg.tris = t; tr.push(t.buffer);
     }
-    geomWorker.postMessage(msg, tr);
+    (rustCoreReady || Promise.resolve()).then(() => {
+      if(!geomWorker){ geomWait.delete(id); const er = new Error('geometry worker failed'); er.workerDown = true; reject(er); return; }
+      msg.rust = GEOM_RUST; // ядро уже загрузилось (или нет — тогда JS, с предупреждением)
+      geomWorker.postMessage(msg, tr);
+    });
   });
 }
 // тело наружу и размноженное массивом (pattern) — общая подготовка
@@ -17336,6 +17969,7 @@ function zcSolidFinish(snap, pos, v0, vol, arr, op){
 }
 function zcSummary(){
   const pos = mesh.geometry.attributes.position.array;
+  const fk = foldKinds(pos); // загибы-изъяны и честные клинья
   const box = new THREE.Box3();
   for(let i=0;i<pos.length;i+=3) box.expandByPoint(new THREE.Vector3(pos[i], pos[i+1], pos[i+2]));
   const r3 = v => [+v.x.toFixed(3), +v.y.toFixed(3), +v.z.toFixed(3)];
@@ -17354,7 +17988,9 @@ function zcSummary(){
     // загибы: ребро, у двух треугольников которого нормали встречные, —
     // плоский вывернутый лоскут поверх соседа (сетка замкнута, объём тот же,
     // но в редакторе это линия, а слайсеру — неоднозначность)
-    folded_edges: foldedEdgeCount(pos),
+    folded_edges: fk[0],
+    // клинья: треугольники навстречу, но расходятся — честное тонкое лезвие
+    thin_wedges: fk[1],
     undo_steps: undoStack.length
   };
 }
@@ -17852,9 +18488,19 @@ async function zcCutThroughCSG(tri){
   let dmin = 0;
   for(let i=0;i<pos.length;i+=3) dmin = Math.min(dmin, n.x*pos[i] + n.y*pos[i+1] + n.z*pos[i+2] - d0);
   if(dmin > -0.01) throw new Error('nothing below this region to cut through');
-  const prism = buildPatchPrismRange(pos, patch.tris, n, dmin - 1, 1);
-  const r = await zcApplySolidAsync(prism, 'cut', false);
+  // за контуром воздух — стенки инструмента чуть наружу, чтобы не легли
+  // в стенки тела (иначе булева оставляет плёнку нулевой толщины)
+  const prism = buildPatchPrismRange(pos, patch.tris, n, dmin - 1, 1, patchAirWiden(pos, patch.tris, n, 0.01));
+  // булева вернула пустоту — вырез убрал бы всё тело (целая грань куба)
+  const r = await zcApplySolidAsync(prism, 'cut', false).catch(err => {
+    throw err.message === 'the result is empty' ? new Error('cut through would remove the whole body') : err;
+  });
   if(!(r.volume_change_mm3 < 0)){ undo(true); throw new Error('cut through removed nothing here'); }
+  // вырез съел всё тело (область — вся грань с отверстиями): не наш случай
+  // (или целая грань куба: булева может оставить сплющенный остаток нулевого объёма)
+  if(!mesh.geometry.attributes.position.count || Math.abs(meshVolumeOf(mesh.geometry.attributes.position.array)) < 1e-3){
+    undo(true); throw new Error('cut through would remove the whole body');
+  }
   if(r.open_edges || r.nonmanifold_edges){ undo(true); throw new Error('cut through did not close the body here'); }
   delete r.solid_volume_mm3;
   dropAirGuides(pos); r.lines = guides.length;
@@ -17998,7 +18644,7 @@ async function zcBevelLoopsCSG(tri, size, segs, which){
 // здесь только `run` и флаг `image`, имена обязаны совпадать.
 const ZC_COMMANDS = {
   get_state: {
-    run: () => zcSummary()
+    run: () => Object.assign(zcSummary(), {round_faces: roundFacesList()})
   },
   get_measurements: {
     run: () => ({measurements: measuresList()})
@@ -18089,7 +18735,9 @@ const ZC_COMMANDS = {
       cachedPatch = null;
       try{ return await zcCutThroughCSG(t); }
       catch(err){
-        if(/nothing below/.test(err.message)) throw err;
+        // «нечего резать» и «вырез убрал бы всё тело» — ответ, не повод для
+        // хирургии: на целой грани куба она давала рёбра на три грани
+        if(/nothing below|whole body/.test(err.message)) throw err;
         cachedPatch = null;
         return zcCutThrough(t); // запасной путь: хирургия без булевых
       }
@@ -18115,9 +18763,9 @@ const ZC_COMMANDS = {
       if(a.project) return zcTextProjected(C, n, {str, h, d}, rot);
       if(zcFaceAt(C, n) < 0) throw new Error('no face with this normal at the centre point');
       textParams = {str, h, d};
-      const v0 = meshVolumeOf(mesh.geometry.attributes.position.array), u0 = undoStack.length;
+      const v0 = meshVolumeOf(mesh.geometry.attributes.position.array), u0 = undoPushes;
       await placeTextAt(txLeftFromAnchor(C, n, textParams), n);
-      if(undoStack.length === u0 || (d !== 0 && Math.abs(meshVolumeOf(mesh.geometry.attributes.position.array) - v0) < 1e-6))
+      if(undoPushes === u0 || (d !== 0 && Math.abs(meshVolumeOf(mesh.geometry.attributes.position.array) - v0) < 1e-6))
         throw new Error('text could not be placed here');
       const cells = textCellsFine(str).size, s = h / 14;
       if(textHasSymbols(str)) return Object.assign({text_width_mm: +textWidth(textParams).toFixed(3), symbols: textLayout(str).items.filter(it => it.sym).map(it => it.sym),
@@ -18357,7 +19005,18 @@ const ZC_COMMANDS = {
           if(d < bd){ second = bd; bd = d; best = ch; }
           else if(d < second) second = d;
         }
-        if(!best) throw new Error('no edge of the body at points[' + i + ']');
+        if(!best){
+          // замкнутый контур (обод цилиндра, край отверстия) — не ребро от
+          // угла до угла: его скругляет bevel_outline
+          const onLoop = chains.some(ch => !ch.isGuide && ch.closed && ch.pts.some((A, k) => {
+            const ab = new THREE.Vector3().subVectors(ch.pts[(k + 1) % ch.pts.length], A), L2 = ab.lengthSq();
+            if(L2 < 1e-12) return false;
+            const t = Math.max(0, Math.min(1, new THREE.Vector3().subVectors(P, A).dot(ab) / L2));
+            return A.clone().addScaledVector(ab, t).distanceTo(P) < 0.05;
+          }));
+          throw new Error(onLoop ? 'points[' + i + '] is on a closed outline (a round rim or a loop of edges) — bevel it with bevel_outline'
+                                 : 'no edge of the body at points[' + i + ']');
+        }
         if(second < 0.05 && second - bd < 1e-6) throw new Error('points[' + i + '] is at a corner — pick a point along the edge');
         if(found.some(f => f.ch === best)) return; // то же ребро дважды
         const ed = analyzeBevelEdge(best.pts);
@@ -18378,7 +19037,7 @@ const ZC_COMMANDS = {
       const nc = bevelCorners(found.map(f => f.ed)).length;
       if(activeTool) setActiveTool(null);
       clearEdgeSel(); deselect(); hidePatch(); ppPatch = null;
-      const v0 = meshVolumeOf(mesh.geometry.attributes.position.array), u0 = undoStack.length;
+      const v0 = meshVolumeOf(mesh.geometry.attributes.position.array), u0 = undoPushes;
       bevelTool.edges = found.map(f => f.ed); bevelTool.face = -1;
       bevelTool.vertPts = vs.length ? vs.map((pt, i) => zcV3(pt, 'vertices[' + i + ']')) : null;
       bev_d.value = size; bev_s.value = segs;
@@ -18391,7 +19050,7 @@ const ZC_COMMANDS = {
         throw new Error('bevel would break the body at ' + size + ' mm' +
           (best ? '; the largest working size for these edges is ' + best + ' mm' : '; no size works for all these edges — use fewer'));
       }
-      if(undoStack.length === u0) throw new Error('bevel did not change the body');
+      if(undoPushes === u0) throw new Error('bevel did not change the body');
       return Object.assign({kind: segs === 1 ? 'chamfer' : 'round', edges: info, ball_corners: nc,
         volume_change_mm3: +(meshVolumeOf(mesh.geometry.attributes.position.array) - v0).toFixed(3)}, zcSummary());
     }
@@ -18442,21 +19101,25 @@ const ZC_COMMANDS = {
       if(!o.through && !(o.depth >= 0.1)) throw new Error('give depth in mm or through: true');
       const r = await zcApplySolidAsync(holeCutTris(P, N, o), 'cut');
       if(Math.abs(r.volume_change_mm3) < 1e-3){ undo(true); throw new Error('nothing to drill here — the hole is outside the body'); }
+      rememberRevolveSurfs(P, N.clone().normalize(), holeProfileRH(o, 0.1 + (o.through ? 0.4 : 0)),
+        o.segments || autoCircSegs(Math.max(o.d / 2, (o.type === 'simple' ? 0 : o.head / 2))));
       return Object.assign({boolean: lastBoolPath}, r);
     }
   },
   add_frustum: {
-    run(a){
+    async run(a){
       const A = zcV3(a.from, 'from'), B = zcV3(a.to, 'to');
       const r1 = +a.r1, r2 = +a.r2, op = a.operation || 'join';
       if(!(r1 >= 0) || !(r2 >= 0) || r1 + r2 < 0.1) throw new Error('radii must be ≥ 0 mm, not both zero');
       if(A.distanceTo(B) < 0.1) throw new Error('from and to must be at least 0.1 mm apart');
       const seg = Math.max(3, Math.min(256, Math.round(+a.segments || 48)));
-      return zcApplySolidAsync(frustumTris(A, B, r1, r2, seg), op); // тот же построитель, что G,U
+      const r = await zcApplySolidAsync(frustumTris(A, B, r1, r2, seg), op); // тот же построитель, что G,U
+      rememberRevolveSurfs(A, new THREE.Vector3().subVectors(B, A).normalize(), [[r1, 0], [r2, A.distanceTo(B)]], seg);
+      return r;
     }
   },
   add_revolve: {
-    run(a){
+    async run(a){
       const B = a.base ? zcV3(a.base, 'base') : new THREE.Vector3();
       const ax = a.axis ? zcV3(a.axis, 'axis') : new THREE.Vector3(0,0,1);
       if(ax.length() < 1e-9) throw new Error('axis must not be zero');
@@ -18493,7 +19156,9 @@ const ZC_COMMANDS = {
           else { tris.push([A.ring[i], A.ring[j], C.ring[j]]); tris.push([A.ring[i], C.ring[j], C.ring[i]]); }
         }
       }
-      return zcApplySolidAsync(tris, a.operation || 'join');
+      const r = await zcApplySolidAsync(tris, a.operation || 'join');
+      rememberRevolveSurfs(B, ax, prof, seg);
+      return r;
     }
   },
   add_sweep: {
@@ -18634,7 +19299,13 @@ const ZC_COMMANDS = {
         ax.normalize();
         let C;
         if(a.pivot != null) C = zcV3(a.pivot, 'pivot');
-        else C = bodyBox(pos, tris || Array.from({length: pos.length / 9}, (_, i) => i)).getCenter(new THREE.Vector3());
+        else {
+          // центр габарита — на сетку 0.001: иначе он лежит на полушаге (FINAL:
+          // z 33.1825), поворот на 90° уводит точки на полшага, округление
+          // двигает их на 0.0005 мм и тонкие щепки ложатся загибами
+          C = bodyBox(pos, tris || Array.from({length: pos.length / 9}, (_, i) => i)).getCenter(new THREE.Vector3());
+          C.set(Math.round(C.x * 1000) / 1000, Math.round(C.y * 1000) / 1000, Math.round(C.z * 1000) / 1000);
+        }
         const step = k => new THREE.Matrix4().makeTranslation(C.x, C.y, C.z)
           .multiply(new THREE.Matrix4().makeRotationAxis(ax, ang * (k + 1) * Math.PI / 180))
           .multiply(new THREE.Matrix4().makeTranslation(-C.x, -C.y, -C.z));
@@ -18679,7 +19350,9 @@ const ZC_COMMANDS = {
       const angle = a.angle == null ? 360 : +a.angle;
       if(!(Math.abs(angle) >= 0.1 && Math.abs(angle) <= 360)) throw new Error('angle must be 0.1…360 degrees, negative — the other way');
       const seg = Math.max(3, Math.min(256, Math.round(+a.segments || 64)));
-      return applyProfileSolid(revolveLoopTris(prof.loop, zcV3(a.axis_point, 'axis_point'), d, angle, seg), a.operation || 'join', null);
+      const A = zcV3(a.axis_point, 'axis_point');
+      return applyProfileSolid(revolveLoopTris(prof.loop, A, d, angle, seg), a.operation || 'join', null)
+        .then(r => { revolveLoopSurfs(prof.loop, A, d, angle, seg); return r; });
     }
   },
   sweep_profile: {
@@ -18711,7 +19384,7 @@ const ZC_COMMANDS = {
       const ch = chains.find(c => c.isGuide && near(c, P)) || chains.find(c => near(c, P));
       if(!ch) throw new Error('no line or edge at this point');
       if(edgeDrag) cancelEdgeMove();
-      const v0 = meshVolumeOf(mesh.geometry.attributes.position.array), u0 = undoStack.length;
+      const v0 = meshVolumeOf(mesh.geometry.attributes.position.array), u0 = undoPushes;
       clearEdgeSel(); toggleEdgeSel(ch);
       startEdgeMove();
       if(!edgeDrag) throw new Error('this line cannot be moved');
@@ -18725,7 +19398,7 @@ const ZC_COMMANDS = {
       finishEdgeMove();
       clearEdgeSel(); hideChordHint();
       return Object.assign({volume_change_mm3: +(meshVolumeOf(mesh.geometry.attributes.position.array) - v0).toFixed(3),
-        history_steps: undoStack.length - u0}, zcSummary());
+        history_steps: undoPushes - u0}, zcSummary());
     }
   },
   get_history: {
@@ -19023,7 +19696,7 @@ function zcHistToJSON(){
       pos: f32ToB64(s.snap.pos), guides: s.snap.guides.map(g => ({a: v3a(g.a), b: v3a(g.b), noExt: !!g.noExt, curve: g.curve || 0})),
       hard: s.snap.hard.map(h => ({a: v3a(h.a), b: v3a(h.b)})),
       anchors: s.snap.anchors.map(a => ({pos: v3a(a.pos), bend: a.bend ? {pts0: a.bend.pts0.map(v3a), t: a.bend.t.slice(), j: a.bend.j} : null})),
-      sketches: s.snap.sketches || [], paints: s.snap.paints || []}}
+      sketches: s.snap.sketches || [], paints: s.snap.paints || [], surfs: Array.isArray(s.snap.surfs) ? s.snap.surfs : undefined}}
     : Object.assign({command: s.command, args: s.args, status: s.status || 'ok', change: s.change == null ? null : s.change}, s.by ? {by: s.by} : {}));
 }
 function zcHistFromJSON(list){
@@ -19031,7 +19704,7 @@ function zcHistFromJSON(list){
       pos: b64ToF32(s.snap.pos), guides: (s.snap.guides || []).map(g => ({a: a3v(g.a), b: a3v(g.b), noExt: g.noExt, curve: g.curve})),
       hard: (s.snap.hard || []).map(h => ({a: a3v(h.a), b: a3v(h.b)})),
       anchors: (s.snap.anchors || []).map(a => ({pos: a3v(a.pos), bend: a.bend ? {pts0: a.bend.pts0.map(a3v), t: a.bend.t, j: a.bend.j} : null})),
-      sketches: s.snap.sketches || [], paints: s.snap.paints || []}}
+      sketches: s.snap.sketches || [], paints: s.snap.paints || [], surfs: Array.isArray(s.snap.surfs) ? s.snap.surfs : undefined}}
     : Object.assign({command: s.command, args: s.args, status: s.status, change: s.change}, s.by ? {by: s.by} : {}));
   zcHistAt = new WeakMap(); zcHistAtEmpty = null;
   if(zcHist.length) zcHistMark(); else zcHistFp = null;
@@ -19084,17 +19757,18 @@ async function zcExec(name, a){
   if(lastBoolPath && res && typeof res === 'object' && !Array.isArray(res)) res.boolean = lastBoolPath;
   return res;
 }
-// Движок булевых тела с телом (solidBoolMesh): 'manifold' — Manifold, по
-// умолчанию, грузится при старте; пока не загрузился или не загрузится
-// (страница открыта файлом) — 'exact', наш meshBoolean. Сменить для сверки —
-// из консоли: zc.boolEngine('exact')
+// Движок булевых: по умолчанию 'boolmesh' — Manifold на Rust внутри ядра
+// (zc_core.wasm), тот же код, что у документа на сервере (агент без вкладки
+// строит ту же модель бит в бит). Вход не годится — считает 'exact', наш
+// meshBoolean. Ядро не загрузилось — тоже exact. Из консоли:
+// zc.boolEngine('exact'), zc.boolEngine('manifold') — Manifold на C++ для
+// сравнения, грузится по требованию
 async function setBoolEngine(name){
-  if(name !== 'exact' && name !== 'manifold') throw new Error('engine must be exact or manifold');
+  if(name !== 'exact' && name !== 'manifold' && name !== 'boolmesh') throw new Error('engine must be boolmesh, exact or manifold');
   if(name === 'manifold') await manifoldLoad();
   GEOM_BOOL_ENGINE = name;
   return name;
 }
-setBoolEngine('manifold').catch(err => console.warn('Manifold did not load, booleans use meshBoolean:', err && err.message || err));
 // Ядро на Rust (zc_core.wasm) для перенесённых функций — и на странице, и
 // в потоке (переключатель едет с задачей). Сверка из консоли: zc.rust(false)
 // включает прежний JS
@@ -19105,7 +19779,8 @@ async function setRustCore(on){
 }
 // по умолчанию включено: бит в бит то же, что JS, а Т-стыки втрое-вчетверо
 // быстрее (README, «Этап 2»). Не загрузилось (файл без сервера) — JS
-setRustCore(true).catch(err => console.warn('zc_core.wasm did not load, healing runs in JS:', err && err.message || err));
+rustCoreReady = setRustCore(true).catch(err => console.warn('zc_core.wasm did not load, healing runs in JS:', err && err.message || err));
+GEOM_BOOL_ENGINE = 'boolmesh'; // без ядра boolmeshBooleanOrNull отдаёт null — считает exact
 window.zc = {run: zcRun, tools: zcToolList, boolEngine: setBoolEngine, rust: setRustCore}; // и для консоли разработчика
 let zcBadgeT = 0;
 function zcAgentBadge(name){

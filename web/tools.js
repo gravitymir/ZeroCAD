@@ -16,7 +16,7 @@
 const ZC_TOOLS = [
   {
     "name": "get_state",
-    "description": "Current model: triangle count, volume (mm³), bounding box, open edges (0 = closed solid), drawn lines, undo steps.",
+    "description": "Current model: triangle count, volume (mm³), bounding box, open edges (0 = closed solid), drawn lines, undo steps, folded_edges (mesh defects: a triangle lying back on its neighbour — should be 0), thin_wedges (honest knife-thin blades of material where two faces meet at under ~11°, e.g. a cut almost along a sloped wall), and round_faces — every hole, cylinder, cone and sphere still on the mesh with kind, hole (true = faces look at the axis), diameter (cone: diameter1, diameter2), center (start on the axis), axis and length in mm.",
     "inputSchema": {
       "type": "object",
       "properties": {},

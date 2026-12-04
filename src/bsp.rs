@@ -449,7 +449,7 @@ pub fn bsp(a: &[Tri], b: &[Tri], op: zc_core::Op) -> Vec<Tri> {
 /// ('exact' | 'bsp'), как lastBoolPath
 pub fn csg(a: &[Tri], b: &[Tri], op: zc_core::Op) -> (Vec<Tri>, &'static str) {
     match crate::face::exact_bool(a, b, op) {
-        Some(t) => (t, "exact"),
+        Some(t) => (t, zc_core::last_bool_engine()),
         None => (bsp(a, b, op), "bsp"),
     }
 }

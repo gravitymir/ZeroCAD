@@ -1,0 +1,6 @@
+{
+  "seam_subtract": {"floats": 107910, "fnv": "0f6f5f421192657e"},
+  "seam_union": {"floats": 107874, "fnv": "bdc2791d00ba0a02"},
+  "seam_intersect": {"floats": 846, "fnv": "2e6a1c8708fb1730"},
+  "coplanar_union": {"floats": 100116, "fnv": "e891ac73af3abc04"}
+}

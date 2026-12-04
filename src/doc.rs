@@ -7,10 +7,11 @@
 //! проект обратно как вкладка `server`. Открытая потом вкладка показывает
 //! модель и историю шагов — шаги те же команды, вкладка умеет их повторить.
 //!
-//! Совпадение с вкладкой — бит в бит при движке булевых `exact`: ядро то же
-//! (крейт core/), построители тел повторяют app.js, числа ответов — как в JS
-//! (jsnum.rs). С Manifold вкладка считает булевы иначе (сетка другая, тоже
-//! замкнутая) — на сервере Manifold нет.
+//! Совпадение с вкладкой — бит в бит: ядро то же (крейт core/), построители
+//! тел повторяют app.js, числа ответов — как в JS (jsnum.rs). Булевы по
+//! умолчанию — boolmesh (Manifold на Rust, `zc_core::bool_auto`), запасной —
+//! `exact`; во вкладке тот же boolmesh из zc_core.wasm. Движок manifold-3d
+//! (JS) есть только во вкладке.
 
 use crate::agent::{base64_decode, base64_encode, Json};
 use crate::jsnum::{fixed, js_round, num, truthy};
@@ -44,6 +45,8 @@ struct Snap {
     anchors: Json,
     sketches: Json,
     paints: Json,
+    /// круглые поверхности (surfs): сетка и они откатываются вместе
+    surfs: Json,
     hist: Vec<Json>,
 }
 
@@ -60,6 +63,9 @@ struct Doc {
     paints: Json,
     hist: Vec<Json>,
     undo: Vec<Snap>,
+    /// undoPushes: сколько шагов записано в историю за всё время. История
+    /// держит 30 шагов, и у полной длина не растёт — «был ли шаг» судим по нему
+    pushes: usize,
     /// lastBoolPath: чем считала булева последней команды ('' — не считала)
     last_bool: &'static str,
     /// zcPatternMats: копии тела-инструмента по кругу (аргумент pattern)
@@ -88,7 +94,7 @@ fn b64_f32(s: &str) -> Vec<f32> {
 impl Doc {
     fn empty(seq: u64) -> Doc {
         Doc { seq, base: Vec::new(), name: "untitled".into(), mesh: Vec::new(), guides: arr(), hard: arr(), anchors: arr(),
-              sketches: arr(), paints: arr(), hist: Vec::new(), undo: Vec::new(), last_bool: "", pattern: None, measure_seq: 0.0 }
+              sketches: arr(), paints: arr(), hist: Vec::new(), undo: Vec::new(), pushes: 0, last_bool: "", pattern: None, measure_seq: 0.0 }
     }
     fn from_session(seq: u64, data: &[u8]) -> Doc {
         let mut d = Doc::empty(seq);
@@ -128,9 +134,11 @@ impl Doc {
     }
     fn snap(&self) -> Snap {
         Snap { mesh: self.mesh.clone(), guides: self.guides.clone(), hard: self.hard.clone(), anchors: self.anchors.clone(),
-               sketches: self.sketches.clone(), paints: self.paints.clone(), hist: self.hist.clone() }
+               sketches: self.sketches.clone(), paints: self.paints.clone(), surfs: self.get("surfs").cloned().unwrap_or_else(arr),
+               hist: self.hist.clone() }
     }
     fn push_undo(&mut self, s: Snap) {
+        self.pushes += 1;
         self.undo.push(s);
         if self.undo.len() > 30 {
             self.undo.remove(0);
@@ -151,6 +159,7 @@ impl Doc {
                 ("anchors", self.anchors.clone()),
                 ("sketches", self.sketches.clone()),
                 ("paints", self.paints.clone()),
+                ("surfs", self.get("surfs").cloned().unwrap_or_else(arr)),
             ])),
         ])
     }
@@ -512,6 +521,7 @@ fn summary(d: &Doc) -> Vec<(&'static str, Json)> {
             slivers += 1;
         }
     }
+    let fk = zc_core::fold_kinds(p);
     vec![
         ("triangles", Json::Num((p.len() / 9) as f64)),
         ("volume_mm3", Json::Num(fixed(mesh_volume(p), 3))),
@@ -521,7 +531,10 @@ fn summary(d: &Doc) -> Vec<(&'static str, Json)> {
         ("nonmanifold_edges", Json::Num(zc_core::non_manifold_edge_count(p) as f64)),
         ("lines", Json::Num(Doc::len_of(&d.guides) as f64)),
         ("slivers", Json::Num(slivers as f64)),
-        ("folded_edges", Json::Num(zc_core::folded_edge_count(p) as f64)),
+        // загибы — изъяны (плёнка, вывернутый треугольник); клинья — честные
+        // тонкие лезвия материала (zc_core::fold_kinds)
+        ("folded_edges", Json::Num(fk.0 as f64)),
+        ("thin_wedges", Json::Num(fk.1 as f64)),
         ("undo_steps", Json::Num(d.undo.len() as f64)),
     ]
 }
@@ -595,6 +608,16 @@ fn new_shape(d: &mut Doc, a: &Json) -> Result<Json, String> {
     d.hard = arr();
     d.paints = arr();
     d.set("surfs", arr());
+    // круглая грань цилиндра и шар — записями, как у отверстий
+    if kind == "cylinder" {
+        let r = size / 2.0;
+        remember_revolve_surfs(d, [r, r, 0.0], [0.0, 0.0, 1.0], &[[r, 0.0], [r, clamp_n(cyh, 0.5, 400.0)]], auto_circ_segs(r));
+    } else if kind == "sphere" {
+        let r = size / 2.0;
+        let pt = Json::Arr(vec![Json::Num(r), Json::Num(r), Json::Num(r)]);
+        remember_surf(d, Json::obj(vec![("k", Json::str("sph")), ("c", pt), ("r", Json::Num(r)),
+                                        ("sag", Json::Num(r * (1.0 - js_cos(std::f64::consts::PI / 16.0)) * 1.5))]));
+    }
     d.set("curveSeq", Json::Num(0.0));
     d.set("shape", Json::Str(kind.clone()));
     d.set("params", Json::obj(vec![("dia", Json::Num(dia)), ("thk", Json::Num(thk)), ("sh", Json::Num(sh)), ("n", Json::Num(n)),
@@ -655,11 +678,11 @@ fn tri_box(t: &[V3; 3]) -> crate::xform::Bx {
     b
 }
 
-/// meshBooleanAuto(a, b, 'union') с движком exact; ответ — треугольники
+/// meshBooleanAuto(a, b, 'union') выбранным движком; ответ — треугольники
 fn union_tris(a: &[[V3; 3]], b: &[[V3; 3]]) -> Result<Vec<[V3; 3]>, String> {
     let fa: Vec<f64> = a.iter().flat_map(|t| t.iter().flat_map(|v| v.iter().copied())).collect();
     let fb: Vec<f64> = b.iter().flat_map(|t| t.iter().flat_map(|v| v.iter().copied())).collect();
-    let arr = zc_core::mesh_boolean(&fa, &fb, zc_core::Op::Union).map_err(|_| "could not triangulate an intersected triangle".to_string())?;
+    let (arr, _) = zc_core::bool_auto(&fa, &fb, zc_core::Op::Union).map_err(|_| "could not triangulate an intersected triangle".to_string())?;
     Ok(arr.chunks_exact(9).map(|c| {
         let v = |o: usize| [c[o] as f64, c[o + 1] as f64, c[o + 2] as f64];
         [v(0), v(3), v(6)]
@@ -733,7 +756,7 @@ fn apply_solid_r(d: &mut Doc, mut tris: Vec<[V3; 3]>, op: &str, round: bool) -> 
         }
         new_mesh = out;
     } else {
-        // solidBoolMesh, движок exact: meshBoolean и ремонт после булевой
+        // solidBoolMesh: булева выбранным движком (boolmesh, запасной exact) и ремонт
         let bop = match op {
             "cut" => zc_core::Op::Subtract,
             "intersect" => zc_core::Op::Intersect,
@@ -750,13 +773,13 @@ fn apply_solid_r(d: &mut Doc, mut tris: Vec<[V3; 3]>, op: &str, round: bool) -> 
                 }
             }
         }
-        let out = zc_core::mesh_boolean(&body, &tool, bop).map_err(|_| "could not triangulate an intersected triangle".to_string())?;
+        let (out, used) = zc_core::bool_auto(&body, &tool, bop).map_err(|_| "could not triangulate an intersected triangle".to_string())?;
         if out.is_empty() {
             return Err("the result is empty".into());
         }
         new_mesh = zc_core::solid_bool_finish(&out, &d.lock()).map_err(|_| "the repair after the boolean failed".to_string())?;
         engine = true;
-        d.last_bool = "exact";
+        d.last_bool = used;
     }
     // zcSolidFinish
     d.push_undo(snap);
@@ -811,6 +834,65 @@ fn seg_arg(a: &Json, k: &str, dflt: f64, hi: f64) -> usize {
     3f64.max(hi.min(js_round(s0))) as usize
 }
 
+/// rememberSurf: запись круглой поверхности в surfs (без дублей — повтор
+/// истории строит те же тела)
+fn remember_surf(d: &mut Doc, s: Json) {
+    let near = |a: Option<&Json>, b: Option<&Json>| -> bool {
+        let (p, q) = (v3_nan(a), v3_nan(b));
+        (p[0] - q[0]).abs() + (p[1] - q[1]).abs() + (p[2] - q[2]).abs() < 1e-4
+    };
+    let close = |a: Option<&Json>, b: Option<&Json>| (num(a) - num(b)).abs() < 1e-6;
+    let mut list = match d.get("surfs") {
+        Some(Json::Arr(l)) => l.clone(),
+        _ => Vec::new(),
+    };
+    let k = s.get("k").and_then(Json::as_str).unwrap_or("").to_string();
+    let round = k == "cyl" || k == "cone";
+    let dup = list.iter().any(|o| {
+        o.get("k").and_then(Json::as_str) == Some(k.as_str())
+            && close(o.get("r"), s.get("r"))
+            && near(o.get("c"), s.get("c"))
+            && (s.get("e").is_none() || near(o.get("e"), s.get("e")))
+            && (!round || (close(o.get("t0"), s.get("t0")) && close(o.get("t1"), s.get("t1"))))
+            && (k != "cone" || close(o.get("r2"), s.get("r2")))
+    });
+    if !dup {
+        list.push(s);
+        d.set("surfs", Json::Arr(list));
+    }
+}
+
+/// rememberRevolveSurfs: круглые грани тела вращения — по участкам профиля
+/// (радиус, высота вдоль оси): ровный радиус — цилиндр, наклон — конус;
+/// плоские кольца и участки на оси — мимо
+fn remember_revolve_surfs(d: &mut Doc, base: V3, ax: V3, prof: &[[f64; 2]], seg: usize) {
+    let pt = |v: V3| Json::Arr(v.iter().map(|&x| Json::Num(x)).collect());
+    let cs = 1.0 - js_cos(std::f64::consts::PI / seg as f64);
+    // с аргументом pattern — и у каждой копии по кругу (как transform_body двигает c и e)
+    let mut at: Vec<(V3, V3)> = vec![(base, ax)];
+    if let Some(mats) = &d.pattern {
+        at.extend(mats.iter().map(|m| (crate::xform::apply(m, base), crate::xform::direction(m, ax))));
+    }
+    for w in prof.windows(2) {
+        let ([r0, h0], [r1, h1]) = (w[0], w[1]);
+        if (r0 < 1e-6 && r1 < 1e-6) || (h1 - h0).abs() < 1e-6 {
+            continue;
+        }
+        let sag = r0.max(r1) * cs;
+        for &(c, e) in &at {
+            let s = if (r1 - r0).abs() < 1e-6 {
+                Json::obj(vec![("k", Json::str("cyl")), ("c", pt(c)), ("e", pt(e)), ("r", Json::Num(r0)),
+                               ("t0", Json::Num(h0.min(h1))), ("t1", Json::Num(h0.max(h1))), ("sag", Json::Num(sag))])
+            } else {
+                let (t0, ra, t1, rb) = if h0 < h1 { (h0, r0, h1, r1) } else { (h1, r1, h0, r0) };
+                Json::obj(vec![("k", Json::str("cone")), ("c", pt(c)), ("e", pt(e)), ("t0", Json::Num(t0)), ("t1", Json::Num(t1)),
+                               ("r", Json::Num(ra)), ("r2", Json::Num(rb)), ("sag", Json::Num(sag))])
+            };
+            remember_surf(d, s);
+        }
+    }
+}
+
 fn add_frustum(d: &mut Doc, a: &Json) -> Result<Json, String> {
     no_pattern(a)?;
     let pa = v3_arg(a, "from")?;
@@ -825,7 +907,10 @@ fn add_frustum(d: &mut Doc, a: &Json) -> Result<Json, String> {
     }
     let seg = seg_arg(a, "segments", 48.0, 256.0);
     let tris = frustum_tris(pa, pb, r1, r2, seg);
-    Ok(with_engine(apply_solid(d, tris, &op)?))
+    let r = apply_solid(d, tris, &op)?;
+    let ax = crate::solids::normalize(sub(pb, pa));
+    remember_revolve_surfs(d, pa, ax, &[[r1, 0.0], [r2, length(sub(pb, pa))]], seg);
+    Ok(with_engine(r))
 }
 
 /// откат последней правки без ветки повтора (undo(true) во вкладке)
@@ -837,6 +922,7 @@ fn drop_last(d: &mut Doc) {
         d.anchors = s.anchors;
         d.sketches = s.sketches;
         d.paints = s.paints;
+        d.set("surfs", s.surfs);
         d.hist = s.hist;
     }
 }
@@ -947,7 +1033,9 @@ fn add_revolve(d: &mut Doc, a: &Json) -> Result<Json, String> {
             }
         }
     }
-    Ok(with_engine(apply_solid(d, tris, &op_arg(a))?))
+    let r = apply_solid(d, tris, &op_arg(a))?;
+    remember_revolve_surfs(d, base, ax, &prof, seg);
+    Ok(with_engine(r))
 }
 
 fn add_sweep(d: &mut Doc, a: &Json) -> Result<Json, String> {
@@ -1052,7 +1140,12 @@ fn revolve_profile(d: &mut Doc, a: &Json) -> Result<Json, String> {
     let seg = seg_arg(a, "segments", 64.0, 256.0);
     let ap = v3_arg(a, "axis_point")?;
     let tris = crate::solids::revolve_loop_tris(&prof, ap, dir, angle, seg)?;
-    apply_profile_solid(d, tris, &op_arg(a))
+    let r = apply_profile_solid(d, tris, &op_arg(a))?;
+    // круглые грани (как revolveLoopSurfs во вкладке)
+    if let Some((ax, rh)) = crate::solids::revolve_loop_rh(&prof, ap, dir, angle) {
+        remember_revolve_surfs(d, ap, ax, &rh, seg);
+    }
+    Ok(r)
 }
 
 fn sweep_profile(d: &mut Doc, a: &Json) -> Result<Json, String> {
@@ -1111,6 +1204,8 @@ fn add_hole(d: &mut Doc, a: &Json) -> Result<Json, String> {
         drop_last(d);
         return Err("nothing to drill here — the hole is outside the body".into());
     }
+    let (rh, seg) = crate::solids::hole_profile_seg(&o, auto_circ_segs)?;
+    remember_revolve_surfs(d, p, crate::solids::normalize(nn), &rh, seg);
     // Object.assign({boolean: lastBoolPath}, r): boolean — первым полем
     let mut out = vec![("boolean", Json::str(d.last_bool))];
     out.extend(res);
@@ -1166,10 +1261,13 @@ fn apply_body_transform(d: &mut Doc, tris: Option<Vec<usize>>, mats: &[crate::xf
     let snap = d.snap();
     let mut used_bool = false;
     for m in mats {
-        // bodyTrisTransformed: через матрицу, до 0.001 мм; зеркало — обход наоборот
+        // bodyTrisTransformed: через матрицу, до 0.001 мм и во float32, как
+        // сама модель (копия на оригинале иначе расходилась с ним на 2e-7 мм —
+        // двойные грани и щели); зеркало — обход наоборот
         let flip = crate::xform::det(m) < 0.0;
+        let f = |x: f64| q3(x) as f32 as f64;
         let piece: Vec<[V3; 3]> = body.iter().map(|&t| {
-            let p: Vec<V3> = (0..3).map(|k| { let q = crate::xform::apply(m, v(t * 9 + k * 3)); [q3(q[0]), q3(q[1]), q3(q[2])] }).collect();
+            let p: Vec<V3> = (0..3).map(|k| { let q = crate::xform::apply(m, v(t * 9 + k * 3)); [f(q[0]), f(q[1]), f(q[2])] }).collect();
             if flip { [p[0], p[2], p[1]] } else { [p[0], p[1], p[2]] }
         }).collect();
         let mut pb = crate::xform::Bx::empty();
@@ -1228,6 +1326,12 @@ fn apply_body_transform(d: &mut Doc, tris: Option<Vec<usize>>, mats: &[crate::xf
             m2 = h;
         }
     }
+    // копии срослись — щепки по линии стыка (линии ещё прежние, как во вкладке)
+    if used_bool {
+        if let Some(t) = zc_core::tidy_after_bool(&m2, &d.lock()) {
+            m2 = t;
+        }
+    }
     d.mesh = m2;
     d.hard = new_hard;
     d.guides = new_guides;
@@ -1235,7 +1339,7 @@ fn apply_body_transform(d: &mut Doc, tris: Option<Vec<usize>>, mats: &[crate::xf
     if let Some(sf) = new_surfs {
         d.set("surfs", sf);
     }
-    d.last_bool = if used_bool { "exact" } else { "" };
+    d.last_bool = if used_bool { zc_core::last_bool_engine() } else { "" };
     let mut res = vec![("volume_change_mm3", Json::Num(fixed(mesh_volume(&d.mesh) - v0, 3)))];
     res.extend(summary(d));
     Ok(res)
@@ -1303,6 +1407,11 @@ fn move_paints_surfs(d: &Doc, pos: &[f32], body: &[usize], in_body: &[bool], mat
                             Some("cyl") => {
                                 set_key(&mut t, "t0", Json::Num(n("t0") * k));
                                 set_key(&mut t, "t1", Json::Num(n("t1") * k));
+                            }
+                            Some("cone") => {
+                                set_key(&mut t, "t0", Json::Num(n("t0") * k));
+                                set_key(&mut t, "t1", Json::Num(n("t1") * k));
+                                set_key(&mut t, "r2", Json::Num(n("r2") * k));
                             }
                             Some("tor") => {
                                 set_key(&mut t, "R", Json::Num(n("R") * k));
@@ -1410,7 +1519,9 @@ fn transform_body(d: &mut Doc, a: &Json) -> Result<Json, String> {
             return Err("rotate.angle must be a non-zero number of degrees".into());
         }
         let ax = crate::solids::normalize(ax);
-        let c = if given("pivot") { v3_arg(a, "pivot")? } else { bb().center() };
+        // центр габарита — на сетку 0.001 (как во вкладке): иначе поворот на
+        // 90° уводит точки на полшага и округление кладёт щепки загибами
+        let c = if given("pivot") { v3_arg(a, "pivot")? } else { bb().center().map(|x| js_round(x * 1000.0) / 1000.0) };
         (0..n_copies).map(|k| crate::xform::about(c, &crate::xform::rotation_axis(ax, ang * (k + 1) as f64 * std::f64::consts::PI / 180.0))).collect()
     } else {
         return Err("give move [dx, dy, dz], scale or rotate {axis, angle}".into());
@@ -1512,7 +1623,7 @@ fn cut_plane(d: &mut Doc, a: &Json) -> Result<Json, String> {
     // applySlice
     let pos = d.mesh.clone();
     let v0 = mesh_volume(&pos);
-    let out = crate::xform::slice_plane_array(&pos, p, n)?;
+    let out = crate::xform::slice_plane_array(&pos, p, n, false)?;
     if out.is_empty() {
         return Err("the plane removes the whole body".into());
     }
@@ -1521,16 +1632,37 @@ fn cut_plane(d: &mut Doc, a: &Json) -> Result<Json, String> {
     }
     let snap = d.snap();
     d.push_undo(snap);
-    let mut m2 = out;
-    if let Some(w) = zc_core::weld_vertices(&m2, 0.0015) {
-        m2 = w;
-    }
-    if let Some(c) = zc_core::cleanup_mesh(&m2) {
-        m2 = c;
-    }
-    if zc_core::open_edge_count(&m2) > 0 || zc_core::non_manifold_edge_count(&m2) > 0 {
-        if let Some(h) = zc_core::heal_all(&m2) {
-            m2 = h;
+    let lock = d.lock();
+    let finish = |mut m2: Vec<f32>| -> (Vec<f32>, usize) {
+        if let Some(w) = zc_core::weld_vertices(&m2, 0.0015) {
+            m2 = w;
+        }
+        if let Some(c) = zc_core::cleanup_mesh(&m2) {
+            m2 = c;
+        }
+        if zc_core::open_edge_count(&m2) > 0 || zc_core::non_manifold_edge_count(&m2) > 0 {
+            if let Some(h) = zc_core::heal_all(&m2) {
+                m2 = h;
+            }
+        }
+        // tidyAfterBool: точки среза у вершин — рёбра короче 0.05 мм
+        if let Some(t) = zc_core::tidy_after_bool(&m2, &lock) {
+            m2 = t;
+        }
+        let bad = zc_core::open_edge_count(&m2) + zc_core::non_manifold_edge_count(&m2);
+        (m2, bad)
+    };
+    // plane_cut режет сетку сам; плоскость по уже существующей грани оставляла
+    // дыры — тогда тот же срез вычитанием коробки точной булевой, если лучше
+    let (mut m2, bad) = finish(out);
+    if bad > 0 {
+        if let Ok(out2) = crate::xform::slice_plane_array(&pos, p, n, true) {
+            if !out2.is_empty() {
+                let (m3, bad3) = finish(out2);
+                if bad3 < bad {
+                    m2 = m3;
+                }
+            }
         }
     }
     d.mesh = m2;
@@ -1580,6 +1712,24 @@ fn tidy_after_edit(d: &mut Doc) {
     }
     if let Some(prev) = d.undo.last().map(|s| s.mesh.clone()) {
         drop_air_guides(d, &prev);
+    }
+}
+/// fixFolds: треугольник, сложенный на соседа в той же плоскости, —
+/// flip_folds; берём, если загибов меньше, сетка не хуже и объём тот же.
+/// Зовут импорт и выдавливание (если загибов прибавилось)
+fn fix_folds(d: &mut Doc) {
+    let f0 = zc_core::fold_kinds(&d.mesh).0;
+    if f0 == 0 {
+        return;
+    }
+    if let Some(m) = zc_core::flip_folds(&d.mesh) {
+        let (o0, n0, v0) = (zc_core::open_edge_count(&d.mesh), zc_core::non_manifold_edge_count(&d.mesh), mesh_volume(&d.mesh));
+        let tol = if 0.05 > v0.abs() * 1e-5 { 0.05 } else { v0.abs() * 1e-5 };
+        if zc_core::fold_kinds(&m).0 < f0 && zc_core::open_edge_count(&m) <= o0 && zc_core::non_manifold_edge_count(&m) <= n0
+            && (mesh_volume(&m) - v0).abs() <= tol
+        {
+            d.mesh = m;
+        }
     }
 }
 /// healAfterBool: чистка, и лечилки — только если остались щели
@@ -1822,16 +1972,21 @@ fn extrude_face(d: &mut Doc, a: &Json) -> Result<Json, String> {
         tidy_after_edit(d);
     } else if applied < 0.0 {
         cleanup(d);
-        let mut done = prism_clear && extrude_looks_clean(d, &snap_pos, applied, area);
+        // extrudeAddedFolds: грань куба, вдавленная целиком, — боковые стенки
+        // ложились на соседние грани плёнкой нулевой толщины (4 загиба)
+        let added_folds = |d: &Doc| zc_core::folded_edge_count(&d.mesh) > zc_core::folded_edge_count(&snap_pos);
+        let mut done = prism_clear && extrude_looks_clean(d, &snap_pos, applied, area) && !added_folds(d);
         if !done && prism_clear {
             heal_all(d);
-            done = extrude_looks_clean(d, &snap_pos, applied, area);
+            done = extrude_looks_clean(d, &snap_pos, applied, area) && !added_folds(d);
         }
         if !done {
             // commitPocketCSG: тело минус призма лоскута
             d.mesh = snap_pos.clone();
             let depth = -applied;
-            let prism = face::prism_range(&snap_pos, &tris, n, -depth, 1.0);
+            // за контуром воздух — стенки призмы чуть наружу (не в стенку тела)
+            let widen = face::patch_air_widen(&snap_pos, &tris, n, 0.01);
+            let prism = face::prism_range_moved(&snap_pos, &tris, n, -depth, 1.0, &widen);
             let body = tri_list(&snap_pos);
             let res = csg(d, &body, &prism, zc_core::Op::Subtract).inspect_err(|_| drop_last(d))?;
             let mut out = Vec::new();
@@ -1842,10 +1997,9 @@ fn extrude_face(d: &mut Doc, a: &Json) -> Result<Json, String> {
         tidy_after_edit(d);
     } else {
         cleanup(d);
-        let fold_free = || zc_core::folded_edge_count(&snap_pos) == 0;
         let clean = prism_clear
             && extrude_looks_clean(d, &snap_pos, applied, area)
-            && !(fold_free() && zc_core::folded_edge_count(&d.mesh) > 0);
+            && zc_core::folded_edge_count(&d.mesh) <= zc_core::folded_edge_count(&snap_pos);
         if !clean {
             // Pad: тело до операции плюс призма поднятия
             let mut padded = false;
@@ -1873,6 +2027,11 @@ fn extrude_face(d: &mut Doc, a: &Json) -> Result<Json, String> {
         }
         tidy_after_edit(d);
     }
+    // загиб из контура модели (три точки почти на прямой, карман насквозь
+    // стенки FINAL) — тот же ремонт, что при импорте, если загибов прибавилось
+    if zc_core::fold_kinds(&d.mesh).0 > zc_core::fold_kinds(&snap_pos).0 {
+        fix_folds(d);
+    }
     // commitExtrude: стало хуже, чем было, — откат и ошибка
     let (o0, n0) = face::mesh_health(&snap_pos);
     let (o1, n1) = face::mesh_health(&d.mesh);
@@ -1898,7 +2057,9 @@ fn cut_through(d: &mut Doc, a: &Json) -> Result<Json, String> {
     let t = crate::solids::face_at(&d.mesh, p, nn).ok_or("no face at this point")?;
     match cut_through_csg(d, t) {
         Ok(r) => Ok(r),
-        Err(e) if e.contains("nothing below") => Err(e),
+        // «вырез убрал бы всё тело» — тоже ответ: хирургия на целой грани
+        // куба давала рёбра на три грани
+        Err(e) if e.contains("nothing below") || e.contains("whole body") => Err(e),
         Err(_) => cut_through_surgery(d, t), // запасной путь: хирургия без булевых
     }
 }
@@ -1919,12 +2080,24 @@ fn cut_through_csg(d: &mut Doc, tri: usize) -> Result<Json, String> {
     if dmin > -0.01 {
         return Err("nothing below this region to cut through".into());
     }
-    let prism = crate::face::prism_range(&pos, &patch.tris, n, dmin - 1.0, 1.0);
-    let (mut r, _) = apply_solid_r(d, prism, "cut", false)?;
+    // за контуром воздух — стенки инструмента чуть наружу, чтобы не легли
+    // в стенки тела (иначе булева оставляет плёнку нулевой толщины)
+    let widen = crate::face::patch_air_widen(&pos, &patch.tris, n, 0.01);
+    let prism = crate::face::prism_range_moved(&pos, &patch.tris, n, dmin - 1.0, 1.0, &widen);
+    // булева вернула пустоту — вырез убрал бы всё тело (целая грань куба)
+    let (mut r, _) = apply_solid_r(d, prism, "cut", false)
+        .map_err(|e| if e == "the result is empty" { "cut through would remove the whole body".to_string() } else { e })?;
     let g = |r: &[(&'static str, Json)], key: &str| r.iter().find(|(n, _)| *n == key).map(|(_, v)| num(Some(v))).unwrap_or(0.0);
     if !(g(&r, "volume_change_mm3") < 0.0) {
         drop_last(d);
         return Err("cut through removed nothing here".into());
+    }
+    if d.mesh.is_empty() || mesh_volume(&d.mesh).abs() < 1e-3 {
+        // вырез съел всё тело (область — вся грань с отверстиями или целая
+        // грань куба; булева может оставить и сплющенный остаток нулевого
+        // объёма): не наш случай
+        drop_last(d);
+        return Err("cut through would remove the whole body".into());
     }
     if g(&r, "open_edges") != 0.0 || g(&r, "nonmanifold_edges") != 0.0 {
         drop_last(d);
@@ -2539,14 +2712,14 @@ fn add_text(d: &mut Doc, a: &Json) -> Result<Json, String> {
         }
         // строка целиком (буквы + штрихи знаков) — одной булевой
         let v0 = mesh_volume(&d.mesh);
-        let u0 = d.undo.len();
+        let u0 = d.pushes;
         let (u, v) = crate::text::basis(n);
         let p0 = crate::solids::adds(crate::solids::adds(c, u, -width / 2.0), v, -h / 2.0);
         let above = if dep > 0.0 { dep } else { 1.0 };
         let below = if dep > 0.0 { 0.5 } else { -dep };
         let tris = crate::textsurf::text_solid_flat(p0, u, v, n, &st, h, above, below);
         let _ = apply_solid(d, tris, if dep < 0.0 { "cut" } else { "join" });
-        if d.undo.len() == u0 || (mesh_volume(&d.mesh) - v0).abs() < 1e-6 {
+        if d.pushes == u0 || (mesh_volume(&d.mesh) - v0).abs() < 1e-6 {
             return Err("text could not be placed here".into());
         }
         let syms: Vec<Json> = items.iter().filter_map(|it| it.sym.clone().map(Json::Str)).collect();
@@ -2559,7 +2732,7 @@ fn add_text(d: &mut Doc, a: &Json) -> Result<Json, String> {
         return Ok(Json::obj(res));
     }
     let v0 = mesh_volume(&d.mesh);
-    let u0 = d.undo.len();
+    let u0 = d.pushes;
     // txLeftFromAnchor: левый нижний угол первой буквы
     let (u, v) = crate::text::basis(n);
     let p0 = {
@@ -2633,10 +2806,14 @@ fn add_text(d: &mut Doc, a: &Json) -> Result<Json, String> {
                         d.mesh = m;
                     }
                 }
+                // tidyAfterBool
+                if let Some(t) = zc_core::tidy_after_bool(&d.mesh, &d.lock()) {
+                    d.mesh = t;
+                }
             }
         }
     }
-    if d.undo.len() == u0 || (dep != 0.0 && (mesh_volume(&d.mesh) - v0).abs() < 1e-6) {
+    if d.pushes == u0 || (dep != 0.0 && (mesh_volume(&d.mesh) - v0).abs() < 1e-6) {
         return Err("text could not be placed here".into());
     }
     let mut res = vec![
@@ -3060,13 +3237,15 @@ struct BevTool {
     anchors: Vec<V3>,
     hard: Vec<(V3, V3)>,
     prot: zc_core::Protect,
+    /// замок линий для чистки щепок после булевой
+    lock: zc_core::Lock,
     /// lastBoolPath последней булевой фаски
     path: &'static str,
 }
 
 /// roundOn: одна попытка по сетке base; Ok(Ok) — целое тело и новый порядок рёбер
 #[allow(clippy::type_complexity)]
-fn bev_round_on(base: &[f32], snap: &[f32], edges: &mut [crate::bevel_edges::Ed], size: f64, segs: usize, searching: bool, prot: &zc_core::Protect,
+fn bev_round_on(base: &[f32], snap: &[f32], edges: &mut [crate::bevel_edges::Ed], size: f64, segs: usize, searching: bool, prot: &zc_core::Protect, lock: &zc_core::Lock,
                 path: &mut &'static str)
     -> Result<Result<(Vec<f32>, Vec<crate::bevel_edges::Ed>), (Vec<f32>, String)>, BevFail> {
     use crate::bevel_edges as be;
@@ -3096,13 +3275,13 @@ fn bev_round_on(base: &[f32], snap: &[f32], edges: &mut [crate::bevel_edges::Ed]
             (t, c.union(*concave))
         })
         .collect();
-    let (m, broken, oi) = match be::round_core(base, &tools, &ctools, &orders, prot) {
+    let (m, broken, oi) = match be::round_core(base, &tools, &ctools, &orders, prot, lock) {
         Ok(r) => {
-            *path = "exact";
+            *path = zc_core::last_bool_engine();
             r
         }
         // точная булева отказала — roundOnPage: булевы с запасным BSP
-        Err(()) => bev_round_page(base, snap, edges, size, segs, &orders, prot, path)?,
+        Err(()) => bev_round_page(base, snap, edges, size, segs, &orders, prot, lock, path)?,
     };
     if !broken.is_empty() {
         return Ok(Err((m, broken)));
@@ -3115,7 +3294,7 @@ fn bev_round_on(base: &[f32], snap: &[f32], edges: &mut [crate::bevel_edges::Ed]
 /// (bevelFinish); целость — против снимка до фаски. path — lastBoolPath
 #[allow(clippy::too_many_arguments)]
 fn bev_round_page(base: &[f32], snap: &[f32], edges: &[crate::bevel_edges::Ed], size: f64, segs: usize, orders: &[Vec<usize>],
-                  prot: &zc_core::Protect, path: &mut &'static str) -> Result<(Vec<f32>, String, usize), BevFail> {
+                  prot: &zc_core::Protect, lock: &zc_core::Lock, path: &mut &'static str) -> Result<(Vec<f32>, String, usize), BevFail> {
     use crate::bevel_edges as be;
     let h0 = crate::face::mesh_health(snap);
     let big = |t: &[V3; 3]| length(cross(sub(t[1], t[0]), sub(t[2], t[0]))) > 1e-6;
@@ -3149,7 +3328,7 @@ fn bev_round_page(base: &[f32], snap: &[f32], edges: &[crate::bevel_edges::Ed], 
                 arr.extend_from_slice(&[q(v[0]), q(v[1]), q(v[2])]);
             }
         }
-        let m = zc_core::bevel_finish(&arr, prot);
+        let m = zc_core::bevel_finish(&arr, prot, lock);
         let h1 = crate::face::mesh_health(&m);
         broken = if h1.0 > h0.0 || h1.1 > h0.1 {
             let mut w = Vec::new();
@@ -3213,13 +3392,13 @@ fn bev_round_split(t: &mut BevTool, size: f64, segs: usize) -> Result<Option<(Ve
             ed.ext.clear();
         }
     }
-    let (after1, r1) = match bev_round_on(&t.base, &t.base, &mut e1, size, segs, false, &t.prot, &mut t.path)? {
+    let (after1, r1) = match bev_round_on(&t.base, &t.base, &mut e1, size, segs, false, &t.prot, &t.lock, &mut t.path)? {
         Ok(x) => x,
         Err(_) => return Ok(None),
     };
     let ex2 = crate::edges::extract(&after1, &t.guides, &t.anchors, &t.hard);
     let Ok(mut e2) = be::ball_corner_edges(&g2, 1e-3, &ex2.chains, &after1, &ex2.vert_tris) else { return Ok(None) };
-    let (m2, r2) = match bev_round_on(&after1, &t.base, &mut e2, size, segs, false, &t.prot, &mut t.path)? {
+    let (m2, r2) = match bev_round_on(&after1, &t.base, &mut e2, size, segs, false, &t.prot, &t.lock, &mut t.path)? {
         Ok(x) => x,
         Err(_) => return Ok(None),
     };
@@ -3238,7 +3417,7 @@ fn bev_apply(t: &mut BevTool, size: f64, segs: usize, searching: bool) -> Result
     let base = t.base.clone();
     let mut mesh;
     let mut broken;
-    match bev_round_on(&base, &t.base, &mut t.edges, size, segs, searching, &t.prot, &mut t.path) {
+    match bev_round_on(&base, &t.base, &mut t.edges, size, segs, searching, &t.prot, &t.lock, &mut t.path) {
         Err(BevFail::Js) => return Ok((false, base, Vec::new())),
         Ok(Ok((m, e))) => {
             mesh = m;
@@ -3454,7 +3633,26 @@ fn bevel_edges(d: &mut Doc, a: &Json) -> Result<Json, String> {
                 second = dd;
             }
         }
-        let Some(ci) = best else { return Err(format!("no edge of the body at points[{i}]")) };
+        let Some(ci) = best else {
+            // замкнутый контур (обод цилиндра, край отверстия) — не ребро
+            // от угла до угла: его скругляет bevel_outline
+            let on_loop = ex.chains.iter().any(|ch| {
+                !ch.guide && ch.closed && (0..ch.pts.len()).any(|k| {
+                    let (pa, pb) = (ch.pts[k], ch.pts[(k + 1) % ch.pts.len()]);
+                    let ab = sub(pb, pa);
+                    let l2 = dot(ab, ab);
+                    l2 >= 1e-12 && {
+                        let t = 0f64.max(1f64.min(dot(sub(p, pa), ab) / l2));
+                        crate::solids::dist(crate::bevel::adds(pa, ab, t), p) < 0.05
+                    }
+                })
+            });
+            return Err(if on_loop {
+                format!("points[{i}] is on a closed outline (a round rim or a loop of edges) — bevel it with bevel_outline")
+            } else {
+                format!("no edge of the body at points[{i}]")
+            });
+        };
         if second < 0.05 && second - bd < 1e-6 {
             return Err(format!("points[{i}] is at a corner — pick a point along the edge"));
         }
@@ -3467,7 +3665,7 @@ fn bevel_edges(d: &mut Doc, a: &Json) -> Result<Json, String> {
     let mut eds: Vec<be::Ed> = found.into_iter().map(|f| f.1).collect();
     let nc = be::corners(&mut eds).len();
     let v0 = mesh_volume(&pos);
-    let u0 = d.undo.len();
+    let u0 = d.pushes;
     // окно Bevel: размер по полю (шаг 0.1 мм), сегменты, предел граней
     let size_t = 0.1f64.max(js_round(size / 0.1) * 0.1);
     let fit = be::fit_max(&mut eds, &pos);
@@ -3480,6 +3678,7 @@ fn bevel_edges(d: &mut Doc, a: &Json) -> Result<Json, String> {
         anchors: an,
         hard: hard.clone(),
         prot: protect_of(d),
+        lock: d.lock(),
         path: "exact",
     };
     let (ok, mesh, arcs) = bev_apply(&mut tool, size_t, segs, false)?;
@@ -3502,7 +3701,7 @@ fn bevel_edges(d: &mut Doc, a: &Json) -> Result<Json, String> {
     let mut final_edges = std::mem::take(&mut tool.edges);
     remember_bevel_surfs(d, &mut final_edges, size_t, segs);
     d.last_bool = tool.path;
-    if d.undo.len() == u0 {
+    if d.pushes == u0 {
         return Err("bevel did not change the body".into());
     }
     let mut res = vec![
@@ -3596,7 +3795,7 @@ fn move_edge(d: &mut Doc, a: &Json) -> Result<Json, String> {
     };
     let ch = ex.chains.iter().find(|c| c.guide && near(c, p)).or_else(|| ex.chains.iter().find(|c| near(c, p))).ok_or("no line or edge at this point")?;
     let v0 = mesh_volume(&pos);
-    let u0 = d.undo.len();
+    let u0 = d.pushes;
     // startEdgeMove
     let mut pts: Vec<V3> = ch.pts.clone();
     let base = ch.pts.clone();
@@ -3761,7 +3960,7 @@ fn move_edge(d: &mut Doc, a: &Json) -> Result<Json, String> {
         })();
         match attempt {
             Some(()) => {
-                d.last_bool = "exact";
+                d.last_bool = zc_core::last_bool_engine();
                 let lock = d.lock();
                 if let Some(m) = zc_core::tidy_slivers(&d.mesh, 0.05, &lock) {
                     d.mesh = m;
@@ -3776,9 +3975,21 @@ fn move_edge(d: &mut Doc, a: &Json) -> Result<Json, String> {
             }
         }
     }
+    // ребро встало на соседнюю точку — треугольники между ними схлопнулись в
+    // линию и дают рёбра на трёх гранях: чистка, если она их убирает и не
+    // открывает щелей (как finishEdgeMove во вкладке)
+    let nm1 = zc_core::non_manifold_edge_count(&d.mesh);
+    if nm1 > 0 {
+        let o1 = zc_core::open_edge_count(&d.mesh);
+        if let Some(c) = zc_core::cleanup_mesh(&d.mesh) {
+            if zc_core::non_manifold_edge_count(&c) < nm1 && zc_core::open_edge_count(&c) <= o1 {
+                d.mesh = c;
+            }
+        }
+    }
     let mut res = vec![
         ("volume_change_mm3", Json::Num(fixed(mesh_volume(&d.mesh) - v0, 3))),
-        ("history_steps", Json::Num((d.undo.len() - u0) as f64)),
+        ("history_steps", Json::Num((d.pushes - u0) as f64)),
     ];
     res.extend(summary(d));
     Ok(Json::obj(res))
@@ -3995,6 +4206,7 @@ fn undo(d: &mut Doc) -> Result<Json, String> {
     d.anchors = s.anchors;
     d.sketches = s.sketches;
     d.paints = s.paints;
+    d.set("surfs", s.surfs);
     d.hist = s.hist;
     Ok(Json::obj(summary(d)))
 }
@@ -4156,6 +4368,10 @@ fn apply_base(d: &mut Doc, s: &Json) {
     d.anchors = f("anchors");
     d.sketches = f("sketches");
     d.paints = f("paints");
+    // круглые поверхности того же снимка; в старых проектах их нет — текущие остаются
+    if let Some(sf) = snap.and_then(|x| x.get("surfs")).filter(|v| matches!(v, Json::Arr(_))) {
+        d.set("surfs", sf.clone());
+    }
 }
 
 /// zcReplay: все шаги с нуля; шаг, который не прошёл, — failed и мимо.
@@ -4551,14 +4767,19 @@ fn norm_hist(v: Option<&Json>) -> Vec<Json> {
             if let Some(n) = s.get("note") {
                 o.push(("note", n.clone()));
             }
-            o.push(("snap", Json::obj(vec![
+            let mut sn = vec![
                 ("pos", Json::Str(f32_b64(&b64_f32(pos)))),
                 ("guides", norm_guides(snap.get("guides"))),
                 ("hard", norm_hard(snap.get("hard"))),
                 ("anchors", norm_anchors(snap.get("anchors"))),
                 ("sketches", or_arr(snap.get("sketches"))),
                 ("paints", or_arr(snap.get("paints"))),
-            ])));
+            ];
+            // surfs — только если были (старые проекты без них: как undefined во вкладке)
+            if let Some(sf) = snap.get("surfs").filter(|v| matches!(v, Json::Arr(_))) {
+                sn.push(("surfs", sf.clone()));
+            }
+            o.push(("snap", Json::obj(sn)));
             out.push(Json::obj(o));
         } else {
             let mut o = vec![("command", cmd.cloned().unwrap_or(Json::Null))];
@@ -4686,6 +4907,18 @@ fn import_mesh(d: &mut Doc, raw: &[f32], name: &str) -> Result<(), String> {
     if let Some(m) = zc_core::tidy_slivers(&d.mesh, 0.05, &lock) {
         d.mesh = m;
     }
+    // healImportCracks: Т-стыки и трещины после округления (почти плоские
+    // треугольники стали нулевыми и выброшены) — весь ремонт healAll;
+    // не стало лучше — откат
+    let bad0 = zc_core::open_edge_count(&d.mesh) + zc_core::non_manifold_edge_count(&d.mesh);
+    if bad0 > 0 {
+        if let Some(m) = zc_core::heal_all(&d.mesh) {
+            if zc_core::open_edge_count(&m) + zc_core::non_manifold_edge_count(&m) < bad0 {
+                d.mesh = m;
+            }
+        }
+    }
+    fix_folds(d);
     // камера на модель
     let (mut lo, mut hi) = ([f64::INFINITY; 3], [f64::NEG_INFINITY; 3]);
     for v in d.mesh.chunks_exact(3) {
@@ -4781,7 +5014,9 @@ pub fn call(name: &str, args: &Json) -> Result<Json, String> {
     }
     let d = g.as_mut().unwrap();
     let opens = name == "open_project" || name == "import_3mf";
-    if d.mesh.is_empty() && name != "new_shape" && !opens {
+    // пустое тело после шага (вычли всё) — undo его вернёт, как во вкладке
+    let undoable = name == "undo" && !d.undo.is_empty();
+    if d.mesh.is_empty() && name != "new_shape" && !opens && !undoable {
         return Err("there is no model yet — start with new_shape".into());
     }
     let record = RECORDED.contains(&name);
@@ -4845,7 +5080,11 @@ fn exec(d: &mut Doc, name: &str, args: &Json) -> Result<Json, String> {
         }
     }
     let res = match name {
-        "get_state" => Ok(Json::obj(summary(d))),
+        "get_state" => {
+            let mut r = summary(d);
+            r.push(("round_faces", crate::paint::round_faces(&d.mesh, d.get("surfs"))));
+            Ok(Json::obj(r))
+        }
         "open_project" => open_project(d, args),
         "import_3mf" => import_3mf(d, args),
         "get_history" => Ok(history_info(d)),
@@ -4969,12 +5208,211 @@ mod tests {
         new_shape(&mut d, &Json::parse(r#"{"shape":"cube","size":20}"#).unwrap()).unwrap();
         let r = add_frustum(&mut d, &Json::parse(r#"{"from":[10,10,-5],"to":[10,10,25],"r1":6,"r2":6,"segments":24,"operation":"cut"}"#).unwrap()).unwrap();
         assert_eq!(r.get("open_edges").and_then(Json::as_f64), Some(0.0));
-        assert_eq!(d.last_bool, "exact"); // поле boolean допишет call(), как zcExec
+        assert_eq!(d.last_bool, "boolmesh"); // движок по умолчанию; поле boolean допишет call(), как zcExec
         let v = r.get("volume_mm3").and_then(Json::as_f64).unwrap();
         assert!((v - 5763.661).abs() < 0.01, "{v}");
         assert_eq!(r.get("undo_steps").and_then(Json::as_f64), Some(1.0));
         let u = undo(&mut d).unwrap();
         assert_eq!(u.get("volume_mm3").and_then(Json::as_f64), Some(8000.0));
+    }
+
+    /// куб 40 мм: на ребре верх/перед — «крышка», вершина которой на 0.0003 мм
+    /// от ребра (почти плоский треугольник из Blender). Как в parity_sliver.3mf
+    fn sliver_cube() -> Vec<f32> {
+        let mut v: Vec<[f32; 3]> = [(0, 0, 0), (1, 0, 0), (1, 1, 0), (0, 1, 0), (0, 0, 1), (1, 0, 1), (1, 1, 1), (0, 1, 1)]
+            .iter()
+            .map(|&(x, y, z)| [x as f32 * 40.0, y as f32 * 40.0, z as f32 * 40.0])
+            .collect();
+        v.push([20.0, -0.0003, 40.0003]);
+        let t = [[0, 2, 1], [0, 3, 2], [4, 8, 6], [8, 5, 6], [4, 6, 7], [4, 5, 8], [0, 1, 5], [0, 5, 4], [1, 2, 6], [1, 6, 5], [2, 3, 7], [2, 7, 6], [3, 0, 4], [3, 4, 7]];
+        t.iter().flat_map(|f| f.iter().flat_map(|&i| v[i])).collect()
+    }
+
+    #[test]
+    fn import_heals_a_cap_flattened_by_rounding() {
+        let raw = sliver_cube();
+        assert_eq!(zc_core::open_edge_count(&raw), 0);
+        // прежний путь: округление, чистка, щепки — крышка выброшена, Т-стык
+        let mut m: Vec<f32> = raw.iter().map(|&x| (js_round(x as f64 * 1000.0) / 1000.0) as f32).collect();
+        if let Some(c) = zc_core::cleanup_mesh(&m) {
+            m = c;
+        }
+        if let Some(c) = zc_core::tidy_slivers(&m, 0.05, &zc_core::Lock::new(vec![], &[])) {
+            m = c;
+        }
+        assert!(zc_core::open_edge_count(&m) > 0);
+        let mut d = Doc::empty(0);
+        import_mesh(&mut d, &raw, "sliver.stl").unwrap();
+        assert_eq!(zc_core::open_edge_count(&d.mesh), 0);
+        assert_eq!(zc_core::non_manifold_edge_count(&d.mesh), 0);
+    }
+
+    #[test]
+    fn cut_plane_along_an_existing_face_stays_closed() {
+        // полка после заливки ниши: срез по x = 109.1 совпадает с передней
+        // стенкой — planeCut оставлял 3 открытых ребра, запасной путь
+        // (коробка точной булевой) закрывает
+        let b = std::fs::read(concat!(env!("CARGO_MANIFEST_DIR"), "/core/tests/fixtures_trim/body.stl")).unwrap();
+        let n = u32::from_le_bytes(b[80..84].try_into().unwrap()) as usize;
+        let mut d = Doc::empty(0);
+        d.mesh = (0..n).flat_map(|i| (0..9).map(move |k| (i, k))).map(|(i, k)| {
+            let o = 84 + i * 50 + 12 + k * 4;
+            f32::from_le_bytes(b[o..o + 4].try_into().unwrap())
+        }).collect();
+        let r = cut_plane(&mut d, &Json::parse(r#"{"point":[109.1,136,22],"normal":[1,0,0]}"#).unwrap()).unwrap();
+        assert_eq!(r.get("open_edges").and_then(Json::as_f64), Some(0.0));
+        assert_eq!(r.get("nonmanifold_edges").and_then(Json::as_f64), Some(0.0));
+        let dv = r.get("volume_change_mm3").and_then(Json::as_f64).unwrap();
+        assert!((dv + 2688.0).abs() < 0.1, "{dv}");
+    }
+
+    #[test]
+    fn whole_face_of_a_cube_pushed_in_and_cut_through() {
+        // стресс-прогон: грань куба целиком вдавлена — боковые стенки ложились
+        // на соседние грани плёнкой (4 загиба); теперь булева, куб короче
+        let mut d = Doc::empty(0);
+        new_shape(&mut d, &Json::parse(r#"{"shape":"cube","size":40}"#).unwrap()).unwrap();
+        let r = extrude_face(&mut d, &Json::parse(r#"{"point":[22.6,0,22.58],"normal":[0,-1,0],"distance":-3.89}"#).unwrap()).unwrap();
+        assert_eq!(r.get("folded_edges").and_then(Json::as_f64), Some(0.0));
+        assert_eq!(r.get("volume_mm3").and_then(Json::as_f64), Some(57760.0));
+        assert_eq!(zc_core::folded_edge_count(&d.mesh), 0);
+        // сквозной вырез целой грани убрал бы всё тело — отказ, куб цел
+        // (прежде хирургия давала рёбра на три грани)
+        let mut d = Doc::empty(0);
+        new_shape(&mut d, &Json::parse(r#"{"shape":"cube","size":40}"#).unwrap()).unwrap();
+        let undo0 = d.undo.len();
+        let e = cut_through(&mut d, &Json::parse(r#"{"point":[31.29,40,7.44],"normal":[0,1,0]}"#).unwrap()).unwrap_err();
+        assert!(e.contains("whole body"), "{e}");
+        assert!((mesh_volume(&d.mesh) - 64000.0).abs() < 1e-6);
+        assert_eq!(d.undo.len(), undo0);
+    }
+
+    #[test]
+    fn cut_through_walls_step_off_the_body_walls() {
+        // стресс-прогон: стенки инструмента сквозного выреза лежали в стенках
+        // тела — булева оставляла плёнку нулевой толщины (10 загибов у
+        // цилиндра с конусом сбоку); теперь над воздухом контур на 0.01 мм шире
+        let mut d = Doc::empty(0);
+        new_shape(&mut d, &Json::parse(r#"{"shape":"cylinder","size":40}"#).unwrap()).unwrap();
+        add_frustum(&mut d, &Json::parse(r#"{"from":[35.6272,24.8517,2.9498],"to":[42.4448,27.1657,2.9498],"r1":4.1,"r2":1.1,"segments":24,"operation":"add"}"#).unwrap()).unwrap();
+        let r = cut_through(&mut d, &Json::parse(r#"{"point":[30.0158,21.1823,40],"normal":[0,0,1]}"#).unwrap()).unwrap();
+        assert_eq!(r.get("folded_edges").and_then(Json::as_f64), Some(0.0));
+        assert_eq!(r.get("open_edges").and_then(Json::as_f64), Some(0.0));
+        let v = mesh_volume(&d.mesh);
+        assert!(v > 40.0 && v < 42.0, "{v}");
+    }
+
+    #[test]
+    fn mirror_copy_lands_on_float32_grid() {
+        // пластина с двумя выступами: зеркало кладёт отражение второго
+        // вплотную к первому (x = 7.576). Копия в double (7.575999…) против
+        // точки модели во float32 (7.57600021) — булева оставляла двойные
+        // грани и щели (bench_plate: 20 открытых рёбер)
+        let bx = |x0: f64, y0: f64, z0: f64, x1: f64, y1: f64, z1: f64| -> Vec<f64> {
+            let v = |i: usize| [if i & 1 != 0 { x1 } else { x0 }, if i & 2 != 0 { y1 } else { y0 }, if i & 4 != 0 { z1 } else { z0 }];
+            let f = [[0, 2, 3, 1], [4, 5, 7, 6], [0, 1, 5, 4], [2, 6, 7, 3], [0, 4, 6, 2], [1, 3, 7, 5]];
+            let mut out = Vec::new();
+            for q in f {
+                for t in [[q[0], q[1], q[2]], [q[0], q[2], q[3]]] {
+                    for i in t {
+                        out.extend_from_slice(&v(i));
+                    }
+                }
+            }
+            out
+        };
+        let f = |v: Vec<f32>| v.iter().map(|&x| x as f64).collect::<Vec<f64>>();
+        // штрихи «букв» на сетке шрифта (шаг 1.357, как у текста высотой 9.5)
+        let mut m: Vec<f32> = bx(0.0, 0.0, 0.0, 23.0, 30.0, 0.6).iter().map(|&x| x as f32).collect();
+        let s = 1.357;
+        for (i, (y0, y1)) in [(2.0, 8.0), (4.714, 9.5), (2.0, 5.0), (12.0, 20.143), (3.0, 26.0), (6.0, 14.0), (2.0, 8.0), (10.0, 18.0), (15.0, 28.0), (2.0, 4.714)].iter().enumerate() {
+            let x0 = 0.643 + 2.0 * s * i as f64;
+            let (r, _) = zc_core::bool_auto(&f(m), &bx(x0, *y0, 0.6, x0 + s, *y1, 1.0), zc_core::Op::Union).unwrap();
+            m = r;
+        }
+        let mut d = Doc::empty(0);
+        d.mesh = m;
+        assert_eq!((zc_core::open_edge_count(&d.mesh), zc_core::non_manifold_edge_count(&d.mesh)), (0, 0));
+        mirror_body(&mut d, &Json::parse(r#"{"plane_point":[14.288,82.9127,0.6],"plane_normal":[1,0,0],"mode":"join"}"#).unwrap()).unwrap();
+        assert_eq!((zc_core::open_edge_count(&d.mesh), zc_core::non_manifold_edge_count(&d.mesh)), (0, 0));
+    }
+    #[test]
+    fn rotate_90_keeps_points_on_the_grid() {
+        // центр габарита на полушаге (z 0.0015, у FINAL — 33.1825): поворот на
+        // 90° уводил точки на полшага, округление 0.001 двигало их на 0.0005
+        // в разные стороны — тонкие щепки ложились загибами
+        // толщины k/1000 с нечётным k — центр на полушаге; у float32 ошибка
+        // разного знака, и округление полушага уходит в разные стороны
+        let ext = |top: f64, pivot: bool| {
+            let mut d = Doc::empty(0);
+            new_shape(&mut d, &Json::parse(r#"{"shape":"cube","size":10}"#).unwrap()).unwrap();
+            let m: Vec<f32> = d.mesh.chunks_exact(3).flat_map(|p| [p[0], p[1], if p[2] > 1.0 { top as f32 } else { 0.0 }]).collect();
+            d.mesh = m;
+            let piv = if pivot { format!(r#","pivot":[5,5,{}]"#, top / 2.0) } else { String::new() };
+            transform_body(&mut d, &Json::parse(&format!(r#"{{"rotate":{{"axis":[0,1,0],"angle":90}}{piv}}}"#)).unwrap()).unwrap();
+            let xs: Vec<f64> = d.mesh.chunks_exact(3).map(|p| p[0] as f64).collect();
+            xs.iter().cloned().fold(f64::MIN, f64::max) - xs.iter().cloned().fold(f64::MAX, f64::min)
+        };
+        let bad = |pivot: bool| (1..42).step_by(2).filter(|&k| (ext(k as f64 / 1000.0, pivot) - k as f64 / 1000.0).abs() > 1e-6).count();
+        assert_eq!(bad(false), 0, "центр габарита не на сетке 0.001");
+        // проверка самой проверки: центр на полушаге толщину портит
+        assert!(bad(true) > 0);
+    }
+    #[test]
+    fn pocket_beside_a_frustum_keeps_a_flat_floor() {
+        // конус торчит из угла куба ниже дна; в грань x = 40 попадает щепка
+        // дна у кольца (лежит в z = 0). Она наклоняла плоскость грани и
+        // отменяла раздвижку контура: дно кармана вставало на 0.001 — загиб
+        let mut d = Doc::empty(0);
+        new_shape(&mut d, &Json::parse(r#"{"shape":"cube","size":40}"#).unwrap()).unwrap();
+        add_frustum(&mut d, &Json::parse(r#"{"from":[36.9796,13.9774,3.6],"to":[36.9796,13.9774,-3.6],"r1":4.4,"r2":4.1,"segments":24,"operation":"add"}"#).unwrap()).unwrap();
+        extrude_face(&mut d, &Json::parse(r#"{"point":[40,4.5041,2.3418],"normal":[1,0,0],"distance":-5.32}"#).unwrap()).unwrap();
+        assert_eq!(zc_core::fold_kinds(&d.mesh), (0, 0));
+        assert_eq!((zc_core::open_edge_count(&d.mesh), zc_core::non_manifold_edge_count(&d.mesh)), (0, 0));
+    }
+    #[test]
+    fn full_history_does_not_refuse_text_or_bevel() {
+        // история держит 30 шагов, и у полной длина не растёт: «шага не было»
+        // судили по длине — текст и фаска на FINAL (30 шагов) отказывали
+        let mut d = Doc::empty(0);
+        new_shape(&mut d, &Json::parse(r#"{"shape":"cube","size":40}"#).unwrap()).unwrap();
+        for _ in 0..31 {
+            let s = d.snap();
+            d.push_undo(s);
+        }
+        assert_eq!(d.undo.len(), 30);
+        let r = add_text(&mut d, &Json::parse(r#"{"text":"AB","center":[20,0,20],"normal":[0,-1,0],"height":8,"depth":0.6}"#).unwrap()).unwrap();
+        assert!(r.get("volume_change_mm3").and_then(Json::as_f64).unwrap() > 1.0);
+        let r = bevel_edges(&mut d, &Json::parse(r#"{"points":[[20,40,40]],"size":1,"segments":1}"#).unwrap()).unwrap();
+        assert!(r.get("volume_change_mm3").and_then(Json::as_f64).unwrap() < -1.0);
+    }
+    #[test]
+    fn round_faces_are_recorded_as_data() {
+        // этап 4, фаза 1: отверстие, зенковка, конус, цилиндр — записями;
+        // get_state знает диаметр и ось, покраска берёт всю круглую грань
+        let mut d = Doc::empty(0);
+        new_shape(&mut d, &Json::parse(r#"{"shape":"cube","size":40}"#).unwrap()).unwrap();
+        add_hole(&mut d, &Json::parse(r#"{"point":[10,10,40],"normal":[0,0,1],"diameter":5,"depth":8}"#).unwrap()).unwrap();
+        add_hole(&mut d, &Json::parse(r#"{"point":[30,10,40],"normal":[0,0,1],"type":"countersink","diameter":3.4,"head_diameter":6,"through":true}"#).unwrap()).unwrap();
+        add_frustum(&mut d, &Json::parse(r#"{"from":[10,30,40],"to":[10,30,50],"r1":6,"r2":3,"operation":"join"}"#).unwrap()).unwrap();
+        let Json::Arr(rf) = crate::paint::round_faces(&d.mesh, d.get("surfs")) else { panic!() };
+        let f = |i: usize, k: &str| rf[i].get(k).and_then(Json::as_f64);
+        assert_eq!(rf.len(), 4);
+        assert_eq!(rf[0].get("kind").and_then(Json::as_str), Some("cylinder"));
+        assert_eq!(rf[0].get("hole").and_then(Json::as_bool), Some(true));
+        assert_eq!((f(0, "diameter"), f(0, "length")), (Some(5.0), Some(8.0)));
+        assert_eq!((f(1, "diameter1"), f(1, "diameter2")), (Some(3.4), Some(6.0)));
+        assert_eq!(f(2, "diameter"), Some(3.4));
+        assert_eq!(rf[3].get("hole").and_then(Json::as_bool), Some(false));
+        assert_eq!((f(3, "diameter1"), f(3, "diameter2"), f(3, "length")), (Some(12.0), Some(6.0), Some(10.0)));
+        // бок цилиндра — без крышек, и красится целиком
+        new_shape(&mut d, &Json::parse(r#"{"shape":"cylinder","size":30}"#).unwrap()).unwrap();
+        let Json::Arr(rf) = crate::paint::round_faces(&d.mesh, d.get("surfs")) else { panic!() };
+        assert_eq!(rf.len(), 1);
+        assert_eq!(rf[0].get("triangles").and_then(Json::as_f64), Some(80.0));
+        let r = paint_face(&mut d, &Json::parse(r#"{"point":[30,15,20],"normal":[1,0,0],"filament":3}"#).unwrap()).unwrap();
+        let Some(Json::Arr(fc)) = r.get("faces") else { panic!() };
+        assert_eq!(fc[0].get("triangles").and_then(Json::as_f64), Some(80.0));
     }
 
     #[test]

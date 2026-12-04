@@ -22,14 +22,18 @@
 //! `mesh_boolean` (`meshBoolean`) — точные булевы, вместе с запасным earcut
 //! three (`earcut.rs`); `NeedJs` — только там, где JS бросил бы ошибку.
 //! Ремонт после булевой (`afterbool.rs`): хвост `solidBoolMesh` и
-//! `bevelRoundCore` (сама булева — за JS: Manifold — C++ в wasm).
+//! `bevelRoundCore`.
+//! `manifold_boolean` — булевы boolmesh (Manifold на Rust), `bool_auto` —
+//! выбранный движок с запасным `mesh_boolean` (manifold_bool.rs).
 
 mod afterbool;
-pub use afterbool::{bevel_finish, folded_edge_count, repair_fold_pairs, resolve_degenerate, solid_bool_finish};
+pub use afterbool::{bevel_finish, drop_needle_fins, flip_folds, fold_kinds, folded_edge_count, repair_fold_pairs, resolve_degenerate, solid_bool_finish, tidy_after_bool};
 mod boolean;
 pub mod jsmath;
 pub mod jspow;
 pub use boolean::{mesh_boolean, NeedJs, Op};
+mod manifold_bool;
+pub use manifold_bool::{bool_auto, bool_engine, last_bool_engine, manifold_boolean, set_bool_engine};
 mod chord;
 pub use chord::js_hypot2;
 mod earcut;
@@ -496,6 +500,30 @@ mod ffi {
         }
     }
 
+    // булева boolmesh (manifold_bool.rs), вход как у zc_mesh_boolean; zc_stat:
+    // 0 — готово (длина может быть 0), 1 — вход не годится, считать exact
+    #[unsafe(no_mangle)]
+    pub extern "C" fn zc_manifold_boolean(op: u32) -> usize {
+        let r = SEG.with(|s| {
+            let s = s.borrow();
+            let na = s[0] as usize;
+            let op = match op { 0 => super::Op::Union, 2 => super::Op::Intersect, _ => super::Op::Subtract };
+            super::manifold_boolean(&s[1..1 + na], &s[1 + na..], op)
+        });
+        match r {
+            Some(v) => {
+                STAT.with(|c| c.set(0));
+                OUT.with(|o| *o.borrow_mut() = v);
+                OUT.with(|o| o.borrow().len())
+            }
+            None => {
+                STAT.with(|c| c.set(1));
+                OUT.with(|o| o.borrow_mut().clear());
+                0
+            }
+        }
+    }
+
     // для сверки с THREE.ShapeUtils.triangulateShape: SEG = [число контуров,
     // точек в каждом (первый — внешний), координаты x,y…]; ответ — номера
     // вершин (f32), zc_stat 1 — JS упал бы
@@ -561,8 +589,27 @@ mod ffi {
     // хвост bevelRoundCore для одного порядка рёбер; ответ всегда сетка
     #[unsafe(no_mangle)]
     pub extern "C" fn zc_bevel_finish() -> usize {
-        let (_, prot) = seg_guides();
-        put(Some(IN.with(|b| super::bevel_finish(&b.borrow(), &prot))))
+        let (lock, prot) = seg_guides();
+        put(Some(IN.with(|b| super::bevel_finish(&b.borrow(), &prot, &lock))))
+    }
+
+    // tidyAfterBool: SEG — как у zc_tidy_slivers; None — сетка та же
+    #[unsafe(no_mangle)]
+    pub extern "C" fn zc_tidy_after_bool() -> usize {
+        let (lock, _) = seg_guides();
+        put(IN.with(|b| super::tidy_after_bool(&b.borrow(), &lock)))
+    }
+
+    // dropNeedleFins: None — плавников нет
+    #[unsafe(no_mangle)]
+    pub extern "C" fn zc_drop_needle_fins() -> usize {
+        put(IN.with(|b| super::drop_needle_fins(&b.borrow())))
+    }
+
+    // flipFolds: None — переворачивать нечего
+    #[unsafe(no_mangle)]
+    pub extern "C" fn zc_flip_folds() -> usize {
+        put(IN.with(|b| super::flip_folds(&b.borrow())))
     }
 
     #[unsafe(no_mangle)]

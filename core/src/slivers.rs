@@ -237,6 +237,31 @@ pub fn weld_tiny_edges_locked(pos: &[f32], max_len: f64, lock: Option<&Lock>) ->
         }
         k
     }
+    // звезда вершины: треугольники с ней (по возрастанию номера)
+    let mut star: Vec<Vec<u32>> = vec![Vec::new(); m.p.len()];
+    for t in 0..nt {
+        for j in 0..3 {
+            star[m.key_at[t * 3 + j] as usize].push(t as u32);
+        }
+    }
+    // изменение объёма (×6), если вершину k перенести в q
+    let star_dv = |k: u32, q: V3| -> f64 {
+        let mut dv = 0.0;
+        for &t in &star[k as usize] {
+            let v = |j: usize| m.p[m.key_at[t as usize * 3 + j] as usize];
+            let (p0, p1, p2) = (v(0), v(1), v(2));
+            let r = |j: usize, p: V3| if m.key_at[t as usize * 3 + j] == k { q } else { p };
+            dv += det(r(0, p0), r(1, p1), r(2, p2)) - det(p0, p1, p2);
+        }
+        dv
+    };
+    // двигать ту, чей перенос меньше меняет объём: точка на хорде дуги уходит
+    // вдоль хорды в вершину дуги, а не вершина дуги — с дуги (торец
+    // скругления полки: −0.26 мм³). Почти равно — как прежде, a к b
+    let keep_a_by_volume = |ra: u32, rb: u32| -> bool {
+        let (pa, pb) = (m.p[ra as usize], m.p[rb as usize]);
+        star_dv(rb, pa).abs() + 1e-9 < star_dv(ra, pb).abs()
+    };
     let mut welds = 0;
     for t in 0..nt {
         for e in 0..3 {
@@ -250,12 +275,20 @@ pub fn weld_tiny_edges_locked(pos: &[f32], max_len: f64, lock: Option<&Lock>) ->
             let (ra, rb) = (find(&mut par, a), find(&mut par, b));
             if ra != rb {
                 match lock {
-                    None => par[ra as usize] = rb,
+                    None => {
+                        if keep_a_by_volume(ra, rb) {
+                            par[rb as usize] = ra;
+                        } else {
+                            par[ra as usize] = rb;
+                        }
+                    }
                     Some(l) => {
                         let (pa, pb) = (m.p[ra as usize], m.p[rb as usize]);
                         let (ma, mb) = (l.can_move(pa, pb), l.can_move(pb, pa));
                         let keep_a = if !ma && !mb {
                             l.end_dist(pa) < l.end_dist(pb)
+                        } else if ma && mb {
+                            keep_a_by_volume(ra, rb)
                         } else {
                             !ma && mb
                         };

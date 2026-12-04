@@ -14,12 +14,14 @@ use zc_core::{js_hypot2, js_hypot3, key_of};
 pub const FILAMENTS: [&str; 8] = ["#f2f2ee", "#e53935", "#1e88e5", "#43a047", "#fdd835", "#3a3a3a", "#fb8c00", "#8e24aa"];
 
 /// поверхность скругления: {k:'cyl', c, e, r, t0, t1, sag} | {k:'sph', c, r, sag} | {k:'tor', c, e, R, h, r, sag}
+/// и круглые грани тел вращения: {k:'cone', c, e, t0, t1, r (у t0), r2 (у t1), sag}
 #[derive(Clone, Debug)]
 pub struct Surf {
-    k: u8, // b'c' цилиндр, b's' шар, b't' тор, 0 — неизвестный
+    k: u8, // b'c' цилиндр, b's' шар, b't' тор, b'k' конус, 0 — неизвестный
     c: V3,
     e: V3,
     r: f64,
+    r2: f64,
     big_r: f64,
     h: f64,
     t0: f64,
@@ -41,6 +43,7 @@ impl Surf {
             Some("cyl") => b'c',
             Some("sph") => b's',
             Some("tor") => b't',
+            Some("cone") => b'k',
             _ => 0,
         };
         Surf {
@@ -48,6 +51,7 @@ impl Surf {
             c: v3n(j.get("c")),
             e: v3n(j.get("e")),
             r: num(j.get("r")),
+            r2: num(j.get("r2")),
             big_r: num(j.get("R")),
             h: num(j.get("h")),
             t0: num(j.get("t0")),
@@ -68,6 +72,28 @@ impl Surf {
         }
         rho
     }
+    /// surfRad: радиус поверхности у точки (у конуса — по высоте вдоль оси)
+    fn rad(&self, x: f64, y: f64, z: f64) -> f64 {
+        if self.k != b'k' {
+            return self.r;
+        }
+        let t = (x - self.c[0]) * self.e[0] + (y - self.c[1]) * self.e[1] + (z - self.c[2]) * self.e[2];
+        self.r + (self.r2 - self.r) * (t - self.t0) / (self.t1 - self.t0)
+    }
+    /// surfNormalOk: у цилиндра и конуса грань треугольника наклонена к оси
+    /// как сама поверхность — плоский торец (крышка, дно отверстия), все
+    /// вершины которого на окружности, не в счёт
+    fn normal_ok(&self, n: V3) -> bool {
+        if self.k != b'c' && self.k != b'k' {
+            return true;
+        }
+        let l = js_hypot3(n[0], n[1], n[2]);
+        if !(l > 1e-12) {
+            return true;
+        }
+        let want = if self.k == b'k' { (self.r2 - self.r).abs() / js_hypot2(self.t1 - self.t0, self.r2 - self.r) } else { 0.0 };
+        (((n[0] * self.e[0] + n[1] * self.e[1] + n[2] * self.e[2]) / l).abs() - want).abs() < 0.3
+    }
     /// surfHas: точка на поверхности (с прогибом хорды)
     pub fn has(&self, x: f64, y: f64, z: f64) -> bool {
         let tol = 0.01;
@@ -85,8 +111,95 @@ impl Surf {
             return false;
         }
         let d = js_hypot3(wx - t * self.e[0], wy - t * self.e[1], wz - t * self.e[2]);
-        d < self.r + tol && d > self.r - self.sag - tol
+        let r = if self.k == b'k' { self.r + (self.r2 - self.r) * (t - self.t0) / (self.t1 - self.t0) } else { self.r };
+        d < r + tol && d > r - self.sag - tol
     }
+}
+
+impl Surf {
+    /// triOn для одной поверхности: вершины на ней, центр внутри, наклон грани
+    fn holds(&self, p: &[f32], u: usize) -> bool {
+        let o = u * 9;
+        let f = |i: usize| p[o + i] as f64;
+        let cx = (f(0) + f(3) + f(6)) / 3.0;
+        let cy = (f(1) + f(4) + f(7)) / 3.0;
+        let cz = (f(2) + f(5) + f(8)) / 3.0;
+        let nrm = cross([f(3) - f(0), f(4) - f(1), f(5) - f(2)], [f(6) - f(0), f(7) - f(1), f(8) - f(2)]);
+        self.has(f(0), f(1), f(2)) && self.has(f(3), f(4), f(5)) && self.has(f(6), f(7), f(8))
+            && self.dist(cx, cy, cz) < self.rad(cx, cy, cz) - 0.15 * self.sag
+            && self.normal_ok(nrm)
+    }
+}
+
+/// roundFacesList: круглые грани из записей (отверстия, цилиндры, конусы,
+/// шары, скругления), которые ещё есть на сетке: вид, отверстие или выступ,
+/// диаметр, ось, начало и длина по треугольникам на ней
+pub fn round_faces(pos: &[f32], recorded: Option<&Json>) -> Json {
+    use crate::jsnum::fixed;
+    let Some(Json::Arr(list)) = recorded else { return Json::Arr(Vec::new()) };
+    let nt = pos.len() / 9;
+    let r3 = |v: V3, n: usize| Json::Arr(v.iter().map(|&x| Json::Num(fixed(x, n))).collect());
+    let mut out = Vec::new();
+    for j in list {
+        let s = Surf::from_json(j);
+        if s.k == 0 {
+            continue;
+        }
+        let (mut cnt, mut tmin, mut tmax, mut inward) = (0usize, f64::INFINITY, f64::NEG_INFINITY, 0.0f64);
+        for u in 0..nt {
+            if !s.holds(pos, u) {
+                continue;
+            }
+            cnt += 1;
+            let o = u * 9;
+            let f = |i: usize| pos[o + i] as f64;
+            for k in 0..3 {
+                let w = [f(k * 3) - s.c[0], f(k * 3 + 1) - s.c[1], f(k * 3 + 2) - s.c[2]];
+                if s.k == b'c' || s.k == b'k' {
+                    let t = w[0] * s.e[0] + w[1] * s.e[1] + w[2] * s.e[2];
+                    tmin = if t < tmin { t } else { tmin };
+                    tmax = if t > tmax { t } else { tmax };
+                }
+            }
+            // грань смотрит к оси (центру) — отверстие
+            let nrm = cross([f(3) - f(0), f(4) - f(1), f(5) - f(2)], [f(6) - f(0), f(7) - f(1), f(8) - f(2)]);
+            let m = [(f(0) + f(3) + f(6)) / 3.0 - s.c[0], (f(1) + f(4) + f(7)) / 3.0 - s.c[1], (f(2) + f(5) + f(8)) / 3.0 - s.c[2]];
+            let radial = if s.k == b's' {
+                m
+            } else {
+                let t = m[0] * s.e[0] + m[1] * s.e[1] + m[2] * s.e[2];
+                [m[0] - t * s.e[0], m[1] - t * s.e[1], m[2] - t * s.e[2]]
+            };
+            inward += dot(nrm, radial);
+        }
+        if cnt == 0 {
+            continue;
+        }
+        let mut e: Vec<(&'static str, Json)> = Vec::new();
+        let kind = match s.k { b'c' => "cylinder", b'k' => "cone", b's' => "sphere", _ => "torus" };
+        e.push(("kind", Json::str(kind)));
+        e.push(("hole", Json::Bool(inward < 0.0)));
+        if s.k == b'k' {
+            let r_at = |t: f64| s.r + (s.r2 - s.r) * (t - s.t0) / (s.t1 - s.t0);
+            e.push(("diameter1", Json::Num(fixed(2.0 * r_at(tmin), 3))));
+            e.push(("diameter2", Json::Num(fixed(2.0 * r_at(tmax), 3))));
+        } else {
+            e.push(("diameter", Json::Num(fixed(2.0 * s.r, 3))));
+        }
+        if s.k == b'c' || s.k == b'k' {
+            e.push(("center", r3(adds(s.c, s.e, tmin), 3)));
+            e.push(("axis", r3(s.e, 4)));
+            e.push(("length", Json::Num(fixed(tmax - tmin, 3))));
+        } else {
+            e.push(("center", r3(s.c, 3)));
+            if s.k == b't' {
+                e.push(("axis", r3(s.e, 4)));
+            }
+        }
+        e.push(("triangles", Json::Num(cnt as f64)));
+        out.push(Json::obj(e));
+    }
+    Json::Arr(out)
 }
 
 fn dist3(a: V3, b: V3) -> f64 {
@@ -210,6 +323,7 @@ pub fn inferred_surfs(hard: &[(V3, V3)]) -> Vec<Surf> {
                 c: c3,
                 e,
                 r: c.r,
+                r2: f64::NAN,
                 big_r: f64::NAN,
                 h: f64::NAN,
                 t0: t0 - c.r,
@@ -252,6 +366,7 @@ pub fn inferred_surfs(hard: &[(V3, V3)]) -> Vec<Surf> {
                 c: x,
                 e: [f64::NAN; 3],
                 r: a.r,
+                r2: f64::NAN,
                 big_r: f64::NAN,
                 h: f64::NAN,
                 t0: f64::NAN,
@@ -288,20 +403,7 @@ impl<'a> Ctx<'a> {
     }
 
     fn tri_on(&self, u: usize) -> bool {
-        let p = self.pos;
-        let o = u * 9;
-        let f = |i: usize| p[o + i] as f64;
-        let cx = (f(0) + f(3) + f(6)) / 3.0;
-        let cy = (f(1) + f(4) + f(7)) / 3.0;
-        let cz = (f(2) + f(5) + f(8)) / 3.0;
-        for s in &self.surfs {
-            if s.has(f(0), f(1), f(2)) && s.has(f(3), f(4), f(5)) && s.has(f(6), f(7), f(8))
-                && s.dist(cx, cy, cz) < s.r - 0.15 * s.sag
-            {
-                return true;
-            }
-        }
-        false
+        self.surfs.iter().any(|s| s.holds(self.pos, u))
     }
 
     /// curvedRegionAt(t): связная область на скруглениях вокруг t
@@ -429,19 +531,34 @@ pub fn paint_faces(ctx: &Ctx, paints: &mut Vec<Paint>, faces: &[(V3, V3)], f: f6
     }
     let mut res = Vec::new();
     let mut probe = None;
+    // сетка в цикле не меняется: треугольник каждой краски ищется один раз
+    // (как в paintFaces; иначе 262 грани plate — 34 тысячи поисков)
+    let mut at: Vec<Option<Option<usize>>> = vec![None; paints.len()];
     for &(p, n) in faces {
         let Some(t) = crate::solids::face_at(ctx.pos, p, Some(normalize(n))) else {
             res.push(Json::obj(vec![("lost", Json::Bool(true))]));
             continue;
         };
         let set: HashSet<usize> = ctx.region_at(t).into_iter().collect();
+        let mut keep_at = Vec::with_capacity(at.len());
+        let mut i = 0;
         paints.retain(|pt| {
-            let (pp, pn) = pt.pn();
-            !matches!(face_of(ctx.pos, &mut probe, pp, pn), Some(u) if set.contains(&u))
+            let u = *at[i].get_or_insert_with(|| {
+                let (pp, pn) = pt.pn();
+                face_of(ctx.pos, &mut probe, pp, pn)
+            });
+            i += 1;
+            let keep = !matches!(u, Some(u) if set.contains(&u));
+            if keep {
+                keep_at.push(Some(u));
+            }
+            keep
         });
+        at = keep_at;
         if f > 1.0 {
             let a = |v: V3| Json::Arr(v.iter().map(|&x| Json::Num(x)).collect());
             paints.push(Paint { p: a(p), n: a(n), f });
+            at.push(None);
         }
         res.push(Json::obj(vec![("filament", Json::Num(f)), ("triangles", Json::Num(set.len() as f64))]));
     }

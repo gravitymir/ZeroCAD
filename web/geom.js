@@ -576,6 +576,23 @@ function weldTinyEdges(pos, maxLen = 0.01, lock = null){
   const par = new Map();
   const find = k => { while(par.get(k) !== k){ par.set(k, par.get(par.get(k))); k = par.get(k); } return k; };
   for(const k of P.keys()) par.set(k, k);
+  // звезда вершины и изменение объёма (×6), если её перенести в q
+  const star = new Map();
+  for(let t = 0; t < nT; t++) for(let j = 0; j < 3; j++){ const k = keyAt[t*3 + j]; const l = star.get(k); if(l) l.push(t); else star.set(k, [t]); }
+  const det = (p, q, r) => p[0] * (q[1] * r[2] - q[2] * r[1]) - p[1] * (q[0] * r[2] - q[2] * r[0]) + p[2] * (q[0] * r[1] - q[1] * r[0]);
+  const starDv = (k, q) => {
+    let dv = 0;
+    for(const t of star.get(k) || []){
+      const p0 = P.get(keyAt[t*3]), p1 = P.get(keyAt[t*3+1]), p2 = P.get(keyAt[t*3+2]);
+      const r = (j, p) => keyAt[t*3 + j] === k ? q : p;
+      dv += det(r(0, p0), r(1, p1), r(2, p2)) - det(p0, p1, p2);
+    }
+    return dv;
+  };
+  // двигать ту, чей перенос меньше меняет объём: точка на хорде дуги уходит
+  // вдоль хорды в вершину дуги, а не вершина дуги — с дуги (торец
+  // скругления полки: −0.26 мм³). Почти равно — как прежде, a к b. Бит в бит с ядром
+  const keepAByVolume = (ra, rb) => Math.abs(starDv(rb, P.get(ra))) + 1e-9 < Math.abs(starDv(ra, P.get(rb)));
   let welds = 0;
   for(let t = 0; t < nT; t++) for(let e = 0; e < 3; e++){
     const a = keyAt[t*3 + e], b = keyAt[t*3 + (e+1)%3];
@@ -584,11 +601,11 @@ function weldTinyEdges(pos, maxLen = 0.01, lock = null){
     if(Math.hypot(pa[0]-pb[0], pa[1]-pb[1], pa[2]-pb[2]) > maxLen) continue;
     const ra = find(a), rb = find(b);
     if(ra !== rb){
-      let keepA = false;
+      let keepA;
       if(lock){
         const pa = P.get(ra), pb = P.get(rb), ma = lock.canMove(pa, pb), mb = lock.canMove(pb, pa);
-        keepA = !ma && !mb ? lock.endDist(pa) < lock.endDist(pb) : !ma && mb;
-      }
+        keepA = !ma && !mb ? lock.endDist(pa) < lock.endDist(pb) : ma && mb ? keepAByVolume(ra, rb) : !ma && mb;
+      } else keepA = keepAByVolume(ra, rb);
       if(keepA) par.set(rb, ra);
       else par.set(ra, rb);
       welds++;
@@ -819,6 +836,28 @@ function geomCoreGuides(pre = []){
   let i = p0 + 2;
   for(const g of gl){ S.set([g.a.x, g.a.y, g.a.z, g.b.x, g.b.y, g.b.z], i); i += 6; }
   for(const a of al){ S.set([a.pos.x, a.pos.y, a.pos.z], i); i += 3; }
+}
+// Чистка щепок после булевой: до четырёх проходов tidySlivers, пока число
+// треугольников меняется. Откат, если стало больше открытых или
+// немногообразных рёбер или загибов, либо объём ушёл дальше
+// max(0.05, |V|·1e-6) мм³ (дугу скругления двигать нельзя). Точная булева
+// оставляет точки пересечения как есть — рёбра короче 0.05 мм у среза
+// плоскостью, текста, скругления (полка: 587 щепок против 39 у Manifold).
+// Бит в бит с ядром (tidy_after_bool)
+function tidyAfterBool(){
+  const pos0 = mesh.geometry.attributes.position.array;
+  if(geomRustOn()){
+    geomCoreGuides();
+    const out = geomCoreRun('zc_tidy_after_bool', pos0);
+    if(out) setMeshFromArray(out);
+    return;
+  }
+  const keep = pos0.slice();
+  const o0 = openEdgeCount(), n0 = nonManifoldEdgeCount(), f0 = foldedEdgeCount(keep), v0 = meshVolumeOf(keep);
+  for(let k=0; k<4 && tidySlivers() > 0; k++);
+  const m = mesh.geometry.attributes.position.array;
+  if(openEdgeCount() > o0 || nonManifoldEdgeCount() > n0 || foldedEdgeCount(m) > f0 ||
+     Math.abs(meshVolumeOf(m) - v0) > Math.max(0.05, Math.abs(v0) * 1e-6)) setMeshFromArray(keep);
 }
 function tidySliversRust(before, maxLen){
   const nBefore = before.length;
@@ -1189,18 +1228,15 @@ function healAfterBool(){
   if(openEdgeCount() === 0 && nonManifoldEdgeCount() === 0) return;
   healAll();
 }
-// useManifold — считать Manifold, если он включён (GEOM_BOOL_ENGINE) и
-// загружен; отказал — meshBoolean. Чем посчитано — geomLastEngine
+// useManifold — считать выбранным движком (GEOM_BOOL_ENGINE: boolmesh или
+// Manifold); отказал — meshBoolean. Чем посчитано — geomLastEngine
 function exactBool(aTris, bTris, op, useManifold){
   try{
     if(!aTris.length || !bTris.length) return null;
     if(openEdgesOfTris(aTris) || openEdgesOfTris(bTris)) return null;
     let arr = null;
     geomLastEngine = 'exact';
-    if(useManifold && GEOM_BOOL_ENGINE === 'manifold' && manifoldLib){
-      arr = manifoldBooleanOrNull(aTris, bTris, op);
-      if(arr) geomLastEngine = 'manifold';
-    }
+    if(useManifold) arr = engineBooleanOrNull(aTris, bTris, op);
     if(!arr) arr = meshBoolean(aTris, bTris, op);
     const tris = [];
     for(let i=0;i<arr.length;i+=9)
@@ -1697,12 +1733,50 @@ function meshBoolean(aTris, bTris, op){
   });
   const constr = constrPieces;
   for(const M of [segA, segB]) for(const L of M.values()) for(const [p, q] of L) constr.add(EKey(p, q));
+  // Ребро, лежащее на цепочке граничных отрезков, — тоже граница. Линия
+  // пересечения на неплоской грани идёт почти коллинеарными точками, и
+  // earcut срезает «уши» в них: хорда поверх цепочки появляется у кусков по
+  // обе стороны линии, и без этой проверки они склеивались в одну область
+  // (вырез поперёк шва полки съедал всё тело). Следующая точка цепочки — с
+  // наименьшим продвижением вдоль ребра: от порядка обхода не зависит. Бит в бит с ядром
+  const cAdj = new Map();
+  for(const ek of constr){ const [a, b] = ek.split('_').map(Number);
+    (cAdj.get(a) || cAdj.set(a, []).get(a)).push(b); (cAdj.get(b) || cAdj.set(b, []).get(b)).push(a); }
+  const covered = (u, v) => {
+    if(!cAdj.has(u) || !cAdj.has(v)) return false;
+    const pu = P[u], d = new THREE.Vector3().subVectors(P[v], pu), l2 = d.lengthSq();
+    if(l2 < 1e-24) return false;
+    const tol = Math.min(5e-5, 1e-2 * Math.sqrt(l2));
+    let cur = u, tc = 0;
+    for(let it = 0; it < 64; it++){
+      const nb = cAdj.get(cur); if(!nb) return false;
+      let bt = 0, bw = -1;
+      for(const w of nb){
+        const t = new THREE.Vector3().subVectors(P[w], pu).dot(d) / l2;
+        if(!(t > tc + 1e-12 && t <= 1 + 1e-9)) continue;
+        if(P[w].distanceToSquared(pu.clone().addScaledVector(d, t)) > tol * tol) continue;
+        if(bw < 0 || t < bt || (t === bt && w < bw)){ bt = t; bw = w; }
+      }
+      if(bw < 0) return false;
+      if(bw === v) return true;
+      cur = bw; tc = bt;
+    }
+    return false;
+  };
   const par = frags.map((_, i) => i);
   const root = i => { while(par[i] !== i){ par[i] = par[par[i]]; i = par[i]; } return i; };
+  // сколько кусков одного тела у ребра: хорда над цепочкой — граница, только
+  // если у неё три куска и больше (куски с обеих сторон линии и «ухо» между
+  // ними). Два куска — обычное ребро: «ухо» нулевой площади с одной стороны
+  // (четыре конуса из одной точки) остаётся в своей области
+  const eCount = new Map();
+  frags.forEach((fr, i) => { if(onState[i]) return; for(let e=0;e<3;e++){
+    const k = fr.side + '#' + EKey(fr.ids[e], fr.ids[(e+1)%3]); eCount.set(k, (eCount.get(k) || 0) + 1); } });
   const byEdge = new Map();
   frags.forEach((fr, i) => { if(onState[i]) return; for(let e=0;e<3;e++){
     const ek = EKey(fr.ids[e], fr.ids[(e+1)%3]);
     if(constr.has(ek)) continue;
+    if(eCount.get(fr.side + '#' + ek) >= 3 && covered(Math.min(fr.ids[e], fr.ids[(e+1)%3]), Math.max(fr.ids[e], fr.ids[(e+1)%3]))) continue;
     const k = fr.side + '#' + ek, j = byEdge.get(k);
     if(j === undefined) byEdge.set(k, i); else { const r1 = root(i), r2 = root(j); if(r1 !== r2) par[r1] = r2; }
   }});
@@ -2253,6 +2327,188 @@ function foldedEdgeCount(pos){
   for(const L of edges.values()) if(L.length === 2 && N[L[0]] && N[L[1]] && N[L[0]].dot(N[L[1]]) < -0.98) n++;
   return n;
 }
+// Загиб — треугольник лёг на соседа в той же плоскости (как в foldKinds),
+// обе третьи вершины по одну сторону общего ребра a–b. Ребро
+// переворачивается: (a b r1) + (b a r2) → (a r2 r1) + (r2 b r1). Берётся,
+// только если оба новых не вырождены, смотрят как больший из старых и ребра
+// r1–r2 ещё нет. Ребро r1–r2 уже есть, а у a (или b) ровно три
+// треугольника — «шатёр» нулевой высоты: вершина уходит, три треугольника
+// становятся одним (r1 r2 b) или (a r2 r1). До четырёх проходов; null — нечего.
+// Бит в бит с flip_folds (core/src/afterbool.rs)
+function flipFolds(pos){
+  if(geomRustOn()) return geomCoreRun('zc_flip_folds', pos); // то же на Rust (core/)
+  let cur = pos, any = false;
+  for(let pass = 0; pass < 4; pass++){
+    const nT = cur.length / 9, P = new Map(), T = [];
+    for(let t = 0; t < nT; t++){
+      const k = [];
+      for(let j = 0; j < 3; j++){
+        const o = t*9 + j*3, kk = keyOf(cur[o], cur[o+1], cur[o+2]);
+        if(!P.has(kk)) P.set(kk, [cur[o], cur[o+1], cur[o+2]]);
+        k.push(kk);
+      }
+      T.push(k);
+    }
+    const half = new Map(), valence = new Map();
+    for(let t = 0; t < nT; t++) for(let e = 0; e < 3; e++){
+      half.set(T[t][e] + '>' + T[t][(e+1)%3], t);
+      valence.set(T[t][e], (valence.get(T[t][e]) || 0) + 1);
+    }
+    const cr = (a, b, c) => {
+      const u = [b[0]-a[0], b[1]-a[1], b[2]-a[2]], v = [c[0]-a[0], c[1]-a[1], c[2]-a[2]];
+      return [u[1]*v[2]-u[2]*v[1], u[2]*v[0]-u[0]*v[2], u[0]*v[1]-u[1]*v[0]];
+    };
+    const dt = (a, b) => a[0]*b[0] + a[1]*b[1] + a[2]*b[2];
+    const raw = t => cr(P.get(T[t][0]), P.get(T[t][1]), P.get(T[t][2]));
+    const unit = t => { const n = raw(t), l2 = dt(n, n); if(!(l2 > 1e-18)) return null; const s = 1 / Math.sqrt(l2); return [n[0]*s, n[1]*s, n[2]*s]; };
+    const off = (t, s, ns) => {
+      const b = P.get(T[s][0]);
+      let m = 0;
+      for(let j = 0; j < 3; j++){
+        const a = P.get(T[t][j]);
+        const d = Math.abs((a[0]-b[0])*ns[0] + (a[1]-b[1])*ns[1] + (a[2]-b[2])*ns[2]);
+        if(d > m) m = d;
+      }
+      return m;
+    };
+    const used = new Set(), add = [];
+    for(let t = 0; t < nT; t++){
+      if(used.has(t)) continue;
+      const nt = unit(t);
+      if(!nt) continue;
+      for(let e = 0; e < 3; e++){
+        const a = T[t][e], b = T[t][(e+1)%3], u = half.get(b + '>' + a);
+        if(u == null || u === t || used.has(u)) continue;
+        const nu = unit(u);
+        if(!nu) continue;
+        if(dt(nt, nu) >= -0.98 || !(off(t, u, nu) < 0.01 && off(u, t, nt) < 0.01)) continue;
+        const r1 = T[t][(e+2)%3], r2 = T[u].find(k => k !== a && k !== b);
+        if(r2 == null || r1 === r2) continue;
+        const big = dt(raw(t), raw(t)) >= dt(raw(u), raw(u)) ? nt : nu;
+        if(half.has(r1 + '>' + r2) || half.has(r2 + '>' + r1)){
+          // шатёр: третий треугольник вершины a — с ребром r1→r2, у b — с r2→r1
+          let done = false;
+          for(const [v, we, tri] of [[a, r1 + '>' + r2, [r1, r2, b]], [b, r2 + '>' + r1, [a, r2, r1]]]){
+            const w = half.get(we);
+            if(w == null || valence.get(v) !== 3 || w === t || w === u || used.has(w) || !T[w].includes(v)) continue;
+            const nn = cr(P.get(tri[0]), P.get(tri[1]), P.get(tri[2]));
+            if(!(dt(nn, nn) > 1e-18 && dt(nn, big) > 0)) continue;
+            used.add(t); used.add(u); used.add(w);
+            add.push(tri);
+            done = true;
+            break;
+          }
+          if(done) break;
+          continue;
+        }
+        const n1 = cr(P.get(a), P.get(r2), P.get(r1)), n2 = cr(P.get(r2), P.get(b), P.get(r1));
+        if(!(dt(n1, n1) > 1e-18 && dt(n2, n2) > 1e-18)) continue;
+        if(!(dt(n1, big) > 0 && dt(n2, big) > 0)) continue;
+        used.add(t); used.add(u);
+        add.push([a, r2, r1], [r2, b, r1]);
+        break;
+      }
+    }
+    if(!add.length) break;
+    const out = [];
+    for(let t = 0; t < nT; t++) if(!used.has(t)) for(const k of T[t]) out.push(...P.get(k));
+    for(const tri of add) for(const k of tri) out.push(...P.get(k));
+    cur = new Float32Array(out);
+    any = true;
+  }
+  return any ? cur : null;
+}
+// Рёбра с треугольниками навстречу (как foldedEdgeCount) — на два вида.
+// Загиб: треугольники лежат друг на друге (каждая вершина одного ближе
+// 0.01 мм к плоскости другого) — плёнка или вывернутый треугольник, изъян.
+// Клин: расходятся заметнее — честное тонкое лезвие материала.
+// [загибы, клинья]. Бит в бит с fold_kinds (core/src/afterbool.rs)
+// fixFolds: треугольник, сложенный на соседа в той же плоскости, —
+// flipFolds; берём, если загибов меньше, сетка не хуже и объём тот же.
+// Зовут импорт и выдавливание (если загибов прибавилось)
+function fixFolds(){
+  const pos = mesh.geometry.attributes.position.array;
+  const f0 = foldKinds(pos)[0];
+  if(!f0) return;
+  const m = flipFolds(pos);
+  if(!m) return;
+  const o0 = openEdgeCount(), n0 = nonManifoldEdgeCount(), v0 = meshVolumeOf(pos);
+  const tol = 0.05 > Math.abs(v0) * 1e-5 ? 0.05 : Math.abs(v0) * 1e-5;
+  const keep = pos.slice();
+  setMeshFromArray(m);
+  if(!(foldKinds(m)[0] < f0 && openEdgeCount() <= o0 && nonManifoldEdgeCount() <= n0 && Math.abs(meshVolumeOf(m) - v0) <= tol))
+    setMeshFromArray(keep);
+}
+function foldKinds(pos){
+  const edges = new Map(), N = [];
+  const a = new THREE.Vector3(), b = new THREE.Vector3(), c = new THREE.Vector3();
+  for(let t=0;t<pos.length/9;t++){
+    const o = t*9;
+    a.fromArray(pos, o); b.fromArray(pos, o+3); c.fromArray(pos, o+6);
+    const n = new THREE.Vector3().subVectors(b, a).cross(new THREE.Vector3().subVectors(c, a));
+    N.push(n.lengthSq() > 1e-18 ? n.normalize() : null);
+    for(let e=0;e<3;e++){
+      const o1 = o + e*3, o2 = o + ((e+1)%3)*3;
+      const k1 = keyOf(pos[o1], pos[o1+1], pos[o1+2]), k2 = keyOf(pos[o2], pos[o2+1], pos[o2+2]);
+      if(k1 === k2) continue;
+      const k = k1 < k2 ? k1+'|'+k2 : k2+'|'+k1;
+      const L = edges.get(k); if(L) L.push(t); else edges.set(k, [t]);
+    }
+  }
+  // наибольшее расстояние вершин треугольника t до плоскости треугольника s
+  const off = (t, s, ns) => {
+    const A = t*9, B = s*9;
+    let m = 0;
+    for(let j=0;j<3;j++){
+      const d = Math.abs((pos[A+j*3] - pos[B]) * ns.x + (pos[A+j*3+1] - pos[B+1]) * ns.y + (pos[A+j*3+2] - pos[B+2]) * ns.z);
+      if(d > m) m = d;
+    }
+    return m;
+  };
+  let folds = 0, wedges = 0;
+  for(const L of edges.values()) if(L.length === 2 && N[L[0]] && N[L[1]] && N[L[0]].dot(N[L[1]]) < -0.98){
+    if(off(L[0], L[1], N[L[1]]) < 0.01 && off(L[1], L[0], N[L[0]]) < 0.01) folds++; else wedges++;
+  }
+  return [folds, wedges];
+}
+// «Плавник»: две иглы (высота над длинной стороной < 0.001 мм) на общем
+// ребре, сложенные друг на друга (нормали навстречу, как в foldedEdgeCount),
+// — обе выбрасываются, Т-стыки зашивает вызывающий. null — плавников нет.
+// Бит в бит с ядром (drop_needle_fins)
+function dropNeedleFins(pos){
+  if(geomRustOn()) return geomCoreRun('zc_drop_needle_fins', pos); // то же на Rust (core/)
+  const nT = pos.length / 9, edges = new Map(), N = [], thin = [];
+  for(let t=0;t<nT;t++){
+    const o = t*9, f = i => pos[o+i];
+    const ux = f(3)-f(0), uy = f(4)-f(1), uz = f(5)-f(2);
+    const vx = f(6)-f(0), vy = f(7)-f(1), vz = f(8)-f(2);
+    const wx = f(6)-f(3), wy = f(7)-f(4), wz = f(8)-f(5);
+    const nx = uy*vz - uz*vy, ny = uz*vx - ux*vz, nz = ux*vy - uy*vx;
+    const l2 = nx*nx + ny*ny + nz*nz, l = Math.sqrt(l2);
+    if(l2 > 1e-18){ const s = 1 / (l === 0 ? 1 : l); N.push([nx*s, ny*s, nz*s]); } else N.push(null);
+    const len = (x, y, z) => Math.sqrt(x*x + y*y + z*z);
+    const m = Math.max(len(ux, uy, uz), len(vx, vy, vz), len(wx, wy, wz));
+    thin.push(m > 0 && l / m < 1e-3);
+    for(let e=0;e<3;e++){
+      const o1 = o + e*3, o2 = o + ((e+1)%3)*3;
+      const k1 = keyOf(pos[o1], pos[o1+1], pos[o1+2]), k2 = keyOf(pos[o2], pos[o2+1], pos[o2+2]);
+      if(k1 === k2) continue;
+      const k = k1 < k2 ? k1+'|'+k2 : k2+'|'+k1;
+      const L = edges.get(k); if(L) L.push(t); else edges.set(k, [t]);
+    }
+  }
+  const drop = new Uint8Array(nT);
+  let any = false;
+  for(const L of edges.values()){
+    if(L.length !== 2 || !thin[L[0]] || !thin[L[1]]) continue;
+    const a = N[L[0]], b = N[L[1]];
+    if(a && b && a[0]*b[0] + a[1]*b[1] + a[2]*b[2] < -0.98){ drop[L[0]] = drop[L[1]] = 1; any = true; }
+  }
+  if(!any) return null;
+  const out = [];
+  for(let t=0;t<nT;t++) if(!drop[t]) for(let i=0;i<9;i++) out.push(pos[t*9+i]);
+  return new Float32Array(out);
+}
 // Булева тела модели pos (Float32Array) с телом tris ([[V,V,V]…]) и починка
 // результата: сварка микрорёбер и разрез соседей у вырожденных, затем
 // чистка (finish). Если вышел дефект — пробует и прежний путь (выбросить
@@ -2269,12 +2525,8 @@ function solidBoolMesh(pos, tris, op, round){
   const R = t => round ? t.map(v => new THREE.Vector3(q3(v.x), q3(v.y), q3(v.z))) : t;
   const bop = op === 'cut' ? 'subtract' : op === 'intersect' ? 'intersect' : 'union';
   const tool = tris.map(R);
-  let out = null;
   geomLastEngine = 'exact';
-  if(GEOM_BOOL_ENGINE === 'manifold' && manifoldLib){
-    out = manifoldBooleanOrNull(body, tool, bop);
-    if(out) geomLastEngine = 'manifold';
-  }
+  let out = engineBooleanOrNull(body, tool, bop);
   if(!out) out = meshBoolean(body, tool, bop);
   if(!out.length) throw new Error('the result is empty');
   if(geomRustOn()){ // весь ремонт после булевой — один вызов ядра, бит в бит
@@ -2317,7 +2569,37 @@ function solidBoolMesh(pos, tris, op, round){
   if(best.bad > 0 && fixedOut !== out && (openBad || small)){ const alt = finish(out); if(alt.bad < best.bad) best = alt; }
   return best.arr;
 }
-// ---------- второй движок булевых: Manifold (vendor/manifold.js + .wasm) ----------
+// ---------- движки булевых: boolmesh (ядро на Rust) и Manifold (C++ в wasm) ----------
+// boolmesh — Manifold, переписанный на чистом Rust (крейт boolmesh, MPL-2.0),
+// внутри zc_core.wasm: тот же код считает и документ на сервере, поэтому
+// вкладка с boolmesh = модель агента бит в бит. Вход готовит ядро (склейка по
+// keyOf, вывернутые треугольники, проверка 2-многообразия); не взял —
+// null, и считает meshBoolean. Нужно загруженное ядро (geomRustOn).
+function boolmeshBooleanOrNull(aTris, bTris, op){
+  if(!geomRustOn()) return null;
+  const X = geomCore.exports, nA = aTris.length * 9, n = 1 + nA + bTris.length * 9;
+  const sp = X.zc_seg(n);
+  const S = new Float64Array(X.memory.buffer, sp, n);
+  S[0] = nA;
+  let i = 1;
+  for(const T of [aTris, bTris]) for(const t of T) for(const v of t){ S[i++] = v.x; S[i++] = v.y; S[i++] = v.z; }
+  const len = X.zc_manifold_boolean(op === 'union' ? 0 : op === 'intersect' ? 2 : 1);
+  if(X.zc_stat() !== 0) return null;
+  return new Float32Array(X.memory.buffer, X.zc_out(), len).slice();
+}
+// Булева выбранным движком: boolmesh или Manifold; null — движок exact или
+// вход не годится, тогда считает meshBoolean. Ставит geomLastEngine
+function engineBooleanOrNull(aTris, bTris, op){
+  if(GEOM_BOOL_ENGINE === 'boolmesh'){
+    const arr = boolmeshBooleanOrNull(aTris, bTris, op);
+    if(arr){ geomLastEngine = 'boolmesh'; return arr; }
+  } else if(GEOM_BOOL_ENGINE === 'manifold' && manifoldLib){
+    const arr = manifoldBooleanOrNull(aTris, bTris, op);
+    if(arr){ geomLastEngine = 'manifold'; return arr; }
+  }
+  return null;
+}
+// ---------- Manifold на C++ (vendor/manifold.js + .wasm), для сравнения ----------
 // Manifold (Apache-2.0) по построению выдаёт замкнутое многообразное тело —
 // без щелей и рёбер на трёх гранях, которые наш meshBoolean оставляет и
 // которые потом лечит починка. Включается GEOM_BOOL_ENGINE = 'manifold' и
@@ -2325,7 +2607,7 @@ function solidBoolMesh(pos, tris, op, round){
 // синхронные). Вход — наши треугольники: вершины склеиваются по keyOf (как
 // во всём ядре), вырожденные (две вершины в одной) выбрасываются. Тело не
 // замкнуто или Manifold отказал — null, и считает meshBoolean
-let GEOM_BOOL_ENGINE = 'exact';  // 'exact' — meshBoolean, 'manifold' — Manifold
+let GEOM_BOOL_ENGINE = 'exact';  // 'exact' — meshBoolean, 'boolmesh' — ядро на Rust, 'manifold' — Manifold C++
 // Ядро на Rust (крейт core/, собран в WebAssembly — zc_core.wasm): те же
 // функции, что здесь, бит в бит: healTJunctions, cleanupMesh и их общий
 // цикл healTJLoop. GEOM_RUST
@@ -2396,10 +2678,8 @@ function manifoldOf(tris){
 // включён и загружен; отказал — meshBoolean. Чем посчитано — geomLastEngine
 function meshBooleanAuto(aTris, bTris, op){
   geomLastEngine = 'exact';
-  if(GEOM_BOOL_ENGINE === 'manifold' && manifoldLib){
-    const arr = manifoldBooleanOrNull(aTris, bTris, op);
-    if(arr){ geomLastEngine = 'manifold'; return arr; }
-  }
+  const arr = engineBooleanOrNull(aTris, bTris, op);
+  if(arr) return arr;
   return meshBoolean(aTris, bTris, op);
 }
 function manifoldBooleanOrNull(aTris, bTris, op){
@@ -2493,6 +2773,19 @@ function bevelRoundCore(base, tools, corners, orders){
         }catch(err){ setMeshFromArray(cur); }
       }
     }
+    // остались загибы — плавник из двух игл: выбросить и зашить Т-стыки
+    {
+      const cur = mesh.geometry.attributes.position.array.slice(), f1 = foldedEdgeCount(cur);
+      const r = f1 > 0 ? dropNeedleFins(cur) : null;
+      if(r){
+        const o0 = openEdgeCount(), n0 = nonManifoldEdgeCount(), v0 = meshVolumeOf(cur);
+        setMeshFromArray(r); healTJLoop(60); cleanupMesh();
+        const m = mesh.geometry.attributes.position.array;
+        if(!(openEdgeCount() <= o0 && nonManifoldEdgeCount() <= n0 && foldedEdgeCount(m) < f1 &&
+             Math.abs(meshVolumeOf(m) - v0) <= Math.max(0.05, Math.abs(v0) * 1e-5))) setMeshFromArray(cur);
+      }
+    }
+    tidyAfterBool();
     }
     // Скругление не вправе рвать тело: много рёбер разом (17 по углам
     // полки) давали дыры, а окно молча показывало и принимало результат —
@@ -2623,4 +2916,5 @@ function textEngraveFinish(res){
     healCracks();
     removeInvertedShells();
   }
+  tidyAfterBool();
 }

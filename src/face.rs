@@ -12,7 +12,7 @@ use crate::solids::{adds, cross, dot, length, normalize, sub, V3};
 use std::collections::{HashMap, HashSet};
 use zc_core::{js_hypot2, js_hypot3, key_of};
 
-type K = (i64, i64, i64);
+pub type K = (i64, i64, i64);
 
 #[inline]
 fn at(pos: &[f32], o: usize) -> V3 {
@@ -356,6 +356,12 @@ fn patch_rec(pos: &[f32], guides: &[Guide], tri: usize, reseeded: bool, plane: O
             if ar < 1e-9 {
                 continue;
             }
+            // щепка, принятая в область как плоская, но повёрнутая поперёк
+            // (куб с конусом: щепка дна у кольца в грани x = 40) — наклоняла
+            // плоскость, дно кармана вставало на 0.001 и складывалось загибом
+            if dot(cx, n0).abs() < 0.999 * ar {
+                continue;
+            }
             if dot(cx, n0) < 0.0 {
                 cx = [-cx[0], -cx[1], -cx[2]];
             }
@@ -499,19 +505,139 @@ pub fn sheet_tris_of(pos: &[f32], tris: &[usize]) -> Vec<usize> {
 
 /// buildPatchPrismRange(pos, tris, n, hLow, hHigh)
 pub fn prism_range(pos: &[f32], tris: &[usize], n: V3, lo: f64, hi: f64) -> Vec<[V3; 3]> {
+    prism_range_moved(pos, tris, n, lo, hi, &HashMap::new())
+}
+
+/// buildPatchPrismRange(pos, tris, n, lo, hi, moved): вершины контура
+/// сдвинуты на `moved` (ключ вершины → сдвиг)
+pub fn prism_range_moved(pos: &[f32], tris: &[usize], n: V3, lo: f64, hi: f64, moved: &HashMap<K, V3>) -> Vec<[V3; 3]> {
+    let mv = |o: usize| -> V3 {
+        let p = at(pos, o);
+        match moved.get(&key_at(pos, o)) {
+            Some(d) => [p[0] + d[0], p[1] + d[1], p[2] + d[2]],
+            None => p,
+        }
+    };
     let l = |p: V3| adds(p, n, lo);
     let u = |p: V3| adds(p, n, hi);
     let mut out = Vec::new();
     for &t in tris {
-        let (a, b, c) = (at(pos, t * 9), at(pos, t * 9 + 3), at(pos, t * 9 + 6));
+        let (a, b, c) = (mv(t * 9), mv(t * 9 + 3), mv(t * 9 + 6));
         out.push([l(a), l(c), l(b)]);
         out.push([u(a), u(b), u(c)]);
     }
-    for (_, _, a, b) in boundary(pos, tris) {
+    for (k1, k2, a, b) in boundary(pos, tris) {
+        let sh = |k: K, p: V3| match moved.get(&k) {
+            Some(d) => [p[0] + d[0], p[1] + d[1], p[2] + d[2]],
+            None => p,
+        };
+        let (a, b) = (sh(k1, a), sh(k2, b));
         out.push([l(a), l(b), u(b)]);
         out.push([l(a), u(b), u(a)]);
     }
     out
+}
+
+fn unit(v: V3) -> V3 {
+    let l = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
+    if l > 0.0 { [v[0] / l, v[1] / l, v[2] / l] } else { [0.0, 0.0, 0.0] }
+}
+
+/// patchAirWiden: сдвиг вершин контура области наружу на `eps` там, где за
+/// ребром контура — воздух (выпуклое ребро тела, соседняя грань уходит вниз).
+/// Тогда стенки призмы сквозного выреза не лежат в стенках тела — булева на
+/// совпадающих стенках оставляет плёнку нулевой толщины (загибы). Там, где за
+/// контуром стенка вверх или та же плоскость (линия), контур не двигается.
+/// Пусто — двигать нечего или сдвиг вывернул бы треугольник области.
+pub fn patch_air_widen(pos: &[f32], tris: &[usize], n: V3, eps: f64) -> HashMap<K, V3> {
+    let none = HashMap::new();
+    let inpatch: HashSet<usize> = tris.iter().copied().collect();
+    let mut dir: HashMap<(K, K), usize> = HashMap::new();
+    for t in 0..pos.len() / 9 {
+        if inpatch.contains(&t) {
+            continue;
+        }
+        for e in 0..3 {
+            dir.insert((key_at(pos, t * 9 + e * 3), key_at(pos, t * 9 + ((e + 1) % 3) * 3)), t);
+        }
+    }
+    let b = boundary(pos, tris);
+    // наружу от каждого ребра контура и «за ним воздух»
+    let mut eo: Vec<(V3, bool)> = Vec::with_capacity(b.len());
+    let mut any = false;
+    for (k1, k2, a, q) in &b {
+        let o = unit(cross(sub(*q, *a), n));
+        let air = match dir.get(&(*k2, *k1)) {
+            Some(&t) => {
+                let (p0, p1, p2) = (at(pos, t * 9), at(pos, t * 9 + 3), at(pos, t * 9 + 6));
+                let m = unit(cross(sub(p1, p0), sub(p2, p0)));
+                dot(m, o) > 0.3
+            }
+            None => false,
+        };
+        any |= air;
+        eo.push((o, air));
+    }
+    if !any {
+        return none;
+    }
+    // вершина: входящее и выходящее ребро контура
+    let mut inc: HashMap<K, (Vec<usize>, Vec<usize>)> = HashMap::new();
+    for (i, r) in b.iter().enumerate() {
+        inc.entry(r.1).or_default().0.push(i);
+        inc.entry(r.0).or_default().1.push(i);
+    }
+    let mut moved: HashMap<K, V3> = HashMap::new();
+    for (k, (ins, outs)) in &inc {
+        if ins.len() != 1 || outs.len() != 1 {
+            continue;
+        }
+        let (ei, eo2) = (ins[0], outs[0]);
+        let (oi, ai) = eo[ei];
+        let (oo, ao) = eo[eo2];
+        let d = if ai && ao {
+            let s = 1.0 + dot(oi, oo);
+            if s < 0.3 {
+                continue;
+            }
+            let f = eps / s;
+            [(oi[0] + oo[0]) * f, (oi[1] + oo[1]) * f, (oi[2] + oo[2]) * f]
+        } else if ai || ao {
+            // двигаем вдоль неподвижного ребра
+            let (o, fdir) = if ai { (oi, unit(sub(b[eo2].3, b[eo2].2))) } else { (oo, unit(sub(b[ei].2, b[ei].3))) };
+            let c = dot(fdir, o);
+            if c.abs() < 0.3 {
+                continue;
+            }
+            let f = eps / c;
+            [fdir[0] * f, fdir[1] * f, fdir[2] * f]
+        } else {
+            continue;
+        };
+        moved.insert(*k, d);
+    }
+    // проверка: треугольники области не вывернулись
+    let mv = |o: usize| -> V3 {
+        let p = at(pos, o);
+        match moved.get(&key_at(pos, o)) {
+            Some(d) => [p[0] + d[0], p[1] + d[1], p[2] + d[2]],
+            None => p,
+        }
+    };
+    for &t in tris {
+        // щепка поперёк грани (лежит в соседней плоскости — куб с конусом:
+        // дно z = 0 у кольца) и до сдвига не смотрит по n — её не судим
+        let (p0, p1, p2) = (at(pos, t * 9), at(pos, t * 9 + 3), at(pos, t * 9 + 6));
+        let c0 = cross(sub(p1, p0), sub(p2, p0));
+        if !(dot(c0, n) > 0.1 * (c0[0] * c0[0] + c0[1] * c0[1] + c0[2] * c0[2]).sqrt()) {
+            continue;
+        }
+        let (a, b2, c) = (mv(t * 9), mv(t * 9 + 3), mv(t * 9 + 6));
+        if !(dot(cross(sub(b2, a), sub(c, a)), n) > 0.0) {
+            return none;
+        }
+    }
+    moved
 }
 
 /// splitClosedParts: (замкнутые части, листы)
@@ -576,7 +702,7 @@ fn open_edges_of(tris: &[[V3; 3]]) -> usize {
     c.values().filter(|&&n| n == 1).count()
 }
 
-/// exactBool(a, b, op) движком exact: None — точный путь не годится (во
+/// exactBool(a, b, op) выбранным движком (boolmesh, запасной exact): None — точный путь не годится (во
 /// вкладке тогда считает запасной BSP)
 pub fn exact_bool(a: &[[V3; 3]], b: &[[V3; 3]], op: zc_core::Op) -> Option<Vec<[V3; 3]>> {
     if a.is_empty() || b.is_empty() || open_edges_of(a) > 0 || open_edges_of(b) > 0 {
@@ -584,7 +710,7 @@ pub fn exact_bool(a: &[[V3; 3]], b: &[[V3; 3]], op: zc_core::Op) -> Option<Vec<[
     }
     let fa: Vec<f64> = a.iter().flat_map(|t| t.iter().flat_map(|v| v.iter().copied())).collect();
     let fb: Vec<f64> = b.iter().flat_map(|t| t.iter().flat_map(|v| v.iter().copied())).collect();
-    let arr = zc_core::mesh_boolean(&fa, &fb, op).ok()?;
+    let (arr, _) = zc_core::bool_auto(&fa, &fb, op).ok()?;
     let tris: Vec<[V3; 3]> = arr.chunks_exact(9).map(|c| [at(c, 0), at(c, 3), at(c, 6)]).collect();
     if open_edges_of(&tris) > 0 {
         return None;
@@ -884,3 +1010,4 @@ pub fn new_fold_edges(prev: &[f32], pos: &[f32], all_new: bool) -> Vec<(V3, V3)>
     }
     out
 }
+

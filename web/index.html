@@ -119,6 +119,37 @@
     border:1px solid var(--line);border-radius:10px;padding:10px 16px;
     font-size:22px;line-height:1.6;color:var(--muted);pointer-events:none}
   #chordHint[hidden]{display:none}
+  /* карточка контекста сверху правой панели: инструмент, выбор, живые
+     значения. Палитры и подсказки переезжают сюда из окна (initCtxCard) */
+  #ctxCard{position:sticky;top:-16px;z-index:5;margin:0 -16px 12px;padding:12px 16px;
+    background:rgba(30,33,40,.82);backdrop-filter:blur(6px);border-bottom:1px solid var(--line)}
+  #ctxCard[hidden]{display:none}
+  #ctxCard #chordHint, #ctxCard #dragTip, #ctxCard #vpanel{position:static !important;left:auto !important;top:auto !important;
+    width:auto !important;transform:none !important;background:transparent;border:0;padding:0;margin:0 0 6px;
+    font-size:14px;line-height:1.5;white-space:normal;pointer-events:auto;box-shadow:none}
+  #ctxCard #chordHint[hidden], #ctxCard #dragTip[hidden], #ctxCard #vpanel[hidden]{display:none}
+  #ctxCard .chgrip{display:none}
+  /* предупреждение в карточке: красный блок во всю ширину */
+  #ctxCard #warnBox{position:static !important;left:auto !important;top:auto !important;width:auto !important;
+    white-space:normal !important;margin:0 0 8px;font-size:15px;padding:6px 10px}
+  /* окна инструментов в карточке: без рамки и плавания, по ширине панели */
+  #ctxCard .tpop{position:static !important;left:auto !important;top:auto !important;width:auto !important;
+    max-width:none !important;transform:none !important;background:transparent !important;border:0 !important;
+    padding:0 !important;margin:0 0 6px !important;box-shadow:none !important;font-size:13px !important}
+  #ctxCard .tpop .prow{font-size:14px !important;gap:6px !important;flex-wrap:wrap;padding-right:0 !important}
+  #ctxCard .tpop input:not([type=checkbox]):not([type=radio]){font-size:16px !important;width:84px !important;padding:4px 8px !important}
+  #ctxCard .tpop #tx_str{width:100% !important}
+  #ctxCard .tpop button{font-size:13px !important;padding:5px 10px !important}
+  #ctxCard .tpop .plab{min-width:64px !important}
+  #ctxCard .tpop .phint, #ctxCard .tpop .exline, #ctxCard .tpop #dv_hint, #ctxCard .tpop #arr_hint{font-size:12px !important;max-width:none !important}
+  #ctxCard .tpop .pinfo{max-width:none !important;font-size:13px !important}
+  #ctxCard .tpop .excmd, #ctxCard .tpop .emcmd, #ctxCard .tpop .linecmd{font-size:14px !important}
+  #ctxCard .tpop .dvs{font-size:14px !important}
+  #ctxCard #dragTip{font-size:15px;color:var(--text)}
+  #ctxTool{font-size:13px;line-height:1.5;margin-bottom:6px}
+  #ctxTool:empty{display:none}
+  #ctxTool b{color:var(--accent2)}
+  #ctxCard .ctxtitle{font-size:11px;text-transform:uppercase;letter-spacing:.06em;color:var(--muted);margin-bottom:6px}
   #chordHint .key{color:var(--accent2);font-weight:700}
   /* части составного выбора — кликабельные карточки внутри палитры */
   /* палитра пропускает мышь к сцене (pointer-events:none) — карточкам мышь
@@ -376,7 +407,7 @@
   <div id="view">
     <div id="grid">
       <div class="h quadonly"></div><div class="v quadonly"></div>
-      <div class="vplabel" style="left:10px;top:10px"><b>3D</b> · LMB orbit · click edge — point · wheel zoom · RMB pan · Ctrl+Z undo</div>
+      <div class="vplabel" id="hud3d" style="left:10px;top:10px"><b>3D</b> · LMB orbit · click edge — point · wheel zoom · RMB pan · Ctrl+Z undo</div>
       <div class="vplabel quadonly" style="left:calc(50% + 10px);top:10px"><b>+X</b> view (side) · grid 1/10 mm</div>
       <div class="vplabel quadonly" style="left:10px;top:calc(50% + 10px)"><b>+Y</b> view (side) · grid 1/10 mm</div>
       <div class="vplabel quadonly" style="left:calc(50% + 10px);top:calc(50% + 10px)"><b>+Z</b> view (top) · grid 1/10 mm</div>
@@ -671,6 +702,7 @@
   <div id="panel">
     <h1><img id="zcLogo" alt="" style="width:1.15em;height:1.15em;vertical-align:-0.2em;margin-right:6px">ZeroCAD</h1>
     <p class="sub">Parametric CAD in the browser</p>
+    <div id="ctxCard" hidden><div class="ctxtitle" id="ctxTitle">Selection</div><div id="ctxTool"></div></div>
 
     <div class="sec">Shape</div>
     <div class="row" style="display:flex;gap:6px 14px;flex-wrap:wrap">
@@ -716,6 +748,10 @@
     <div class="row" style="display:flex;align-items:center;gap:10px;justify-content:space-between">
       <span style="font-size:12px;color:var(--muted)">Hints for beginners</span>
       <label class="switch"><input type="checkbox" id="hintsChk" checked><span class="knob"></span></label>
+    </div>
+    <div class="row" style="display:flex;align-items:center;gap:10px;justify-content:space-between" title="On: mouse and numpad as in Blender (MMB orbit, Shift+MMB pan, Ctrl+MMB zoom, numpad 1/3/7 views). Off: LMB orbit, RMB pan — for a touchpad">
+      <span style="font-size:12px;color:var(--muted)">Blender navigation · <b style="color:var(--text);font-weight:400">MMB orbit</b></span>
+      <label class="switch"><input type="checkbox" id="navBlender" checked><span class="knob"></span></label>
     </div>
 
     <div class="sec">Trace (car)</div>

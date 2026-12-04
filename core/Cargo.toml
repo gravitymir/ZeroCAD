@@ -8,6 +8,11 @@ description = "Ядро геометрии ZeroCAD на Rust: те же функ
 # на чистом std и его сборка не трогает WebAssembly
 [workspace]
 
+# boolmesh — Manifold на чистом Rust (MPL-2.0): булевы, замкнутые по
+# построению; без rayon — один поток, порядок и числа те же в wasm и нативно
+[dependencies]
+boolmesh = { version = "=0.2.3", default-features = false }
+
 [lib]
 crate-type = ["cdylib", "rlib"]
 

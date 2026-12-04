@@ -190,6 +190,275 @@ pub fn folded_edge_count(pos: &[f32]) -> usize {
     n
 }
 
+/// `flipFolds(pos)`: загиб — треугольник лёг на соседа в той же плоскости
+/// (как в `foldKinds`: вершины ближе 0.01 мм к плоскости друг друга), обе
+/// третьи вершины по одну сторону общего ребра a–b. Ребро переворачивается:
+/// (a b r1) + (b a r2) → (a r2 r1) + (r2 b r1). Берётся, только если оба
+/// новых не вырождены, смотрят как больший из старых и ребра r1–r2 ещё нет.
+/// Ребро r1–r2 уже есть, а у a (или b) ровно три треугольника — это
+/// «шатёр» нулевой высоты: вершина уходит, три треугольника становятся
+/// одним (r1 r2 b) или (a r2 r1). До четырёх проходов; `None` — нечего.
+pub fn flip_folds(pos: &[f32]) -> Option<Vec<f32>> {
+    let mut cur = pos.to_vec();
+    let mut any = false;
+    for _ in 0..4 {
+        let n_t = cur.len() / 9;
+        let mut ks = Keys::new();
+        let mut tt: Vec<[usize; 3]> = Vec::with_capacity(n_t);
+        for t in 0..n_t {
+            tt.push([ks.of(&cur, t * 9), ks.of(&cur, t * 9 + 3), ks.of(&cur, t * 9 + 6)]);
+        }
+        let p = &ks.p;
+        let mut half: FxMap<(usize, usize), usize> = FxMap::default();
+        let mut valence = vec![0u32; p.len()];
+        for t in 0..n_t {
+            for e in 0..3 {
+                half.insert((tt[t][e], tt[t][(e + 1) % 3]), t);
+                valence[tt[t][e]] += 1;
+            }
+        }
+        let cr = |a: V3, b: V3, c: V3| -> V3 {
+            let u = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
+            let v = [c[0] - a[0], c[1] - a[1], c[2] - a[2]];
+            [u[1] * v[2] - u[2] * v[1], u[2] * v[0] - u[0] * v[2], u[0] * v[1] - u[1] * v[0]]
+        };
+        let dt = |a: V3, b: V3| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+        let raw = |t: usize| cr(p[tt[t][0]], p[tt[t][1]], p[tt[t][2]]);
+        let unit = |t: usize| -> Option<V3> {
+            let n = raw(t);
+            let l2 = dt(n, n);
+            if l2 > 1e-18 {
+                let s = 1.0 / l2.sqrt();
+                Some([n[0] * s, n[1] * s, n[2] * s])
+            } else {
+                None
+            }
+        };
+        let off = |t: usize, s: usize, ns: V3| -> f64 {
+            let b = p[tt[s][0]];
+            let mut m = 0.0f64;
+            for j in 0..3 {
+                let a = p[tt[t][j]];
+                let d = ((a[0] - b[0]) * ns[0] + (a[1] - b[1]) * ns[1] + (a[2] - b[2]) * ns[2]).abs();
+                if d > m {
+                    m = d;
+                }
+            }
+            m
+        };
+        let mut used = vec![false; n_t];
+        let mut add: Vec<[usize; 3]> = Vec::new();
+        for t in 0..n_t {
+            if used[t] {
+                continue;
+            }
+            let Some(nt) = unit(t) else { continue };
+            for e in 0..3 {
+                let (a, b) = (tt[t][e], tt[t][(e + 1) % 3]);
+                let Some(&u) = half.get(&(b, a)) else { continue };
+                if u == t || used[u] {
+                    continue;
+                }
+                let Some(nu) = unit(u) else { continue };
+                if dt(nt, nu) >= -0.98 || !(off(t, u, nu) < 0.01 && off(u, t, nt) < 0.01) {
+                    continue;
+                }
+                let r1 = tt[t][(e + 2) % 3];
+                let Some(&r2) = tt[u].iter().find(|&&k| k != a && k != b) else { continue };
+                if r1 == r2 {
+                    continue;
+                }
+                let big = if dt(raw(t), raw(t)) >= dt(raw(u), raw(u)) { nt } else { nu };
+                if half.contains_key(&(r1, r2)) || half.contains_key(&(r2, r1)) {
+                    // шатёр: третий треугольник вершины a — с ребром r1→r2,
+                    // у b — с ребром r2→r1
+                    let mut done = false;
+                    for (v, w_edge, tri) in [(a, (r1, r2), [r1, r2, b]), (b, (r2, r1), [a, r2, r1])] {
+                        let Some(&w) = half.get(&w_edge) else { continue };
+                        if valence[v] != 3 || w == t || w == u || used[w] || !tt[w].contains(&v) {
+                            continue;
+                        }
+                        let nn = cr(p[tri[0]], p[tri[1]], p[tri[2]]);
+                        if !(dt(nn, nn) > 1e-18 && dt(nn, big) > 0.0) {
+                            continue;
+                        }
+                        used[t] = true;
+                        used[u] = true;
+                        used[w] = true;
+                        add.push(tri);
+                        done = true;
+                        break;
+                    }
+                    if done {
+                        break;
+                    }
+                    continue;
+                }
+                let (n1, n2) = (cr(p[a], p[r2], p[r1]), cr(p[r2], p[b], p[r1]));
+                if !(dt(n1, n1) > 1e-18 && dt(n2, n2) > 1e-18) {
+                    continue;
+                }
+                if !(dt(n1, big) > 0.0 && dt(n2, big) > 0.0) {
+                    continue;
+                }
+                used[t] = true;
+                used[u] = true;
+                add.push([a, r2, r1]);
+                add.push([r2, b, r1]);
+                break;
+            }
+        }
+        if add.is_empty() {
+            break;
+        }
+        let mut out = Vec::with_capacity(cur.len());
+        for t in 0..n_t {
+            if !used[t] {
+                for &k in &tt[t] {
+                    emit(&mut out, p[k]);
+                }
+            }
+        }
+        for tri in &add {
+            for &k in tri {
+                emit(&mut out, p[k]);
+            }
+        }
+        cur = out;
+        any = true;
+    }
+    if any { Some(cur) } else { None }
+}
+
+/// `foldKinds(pos)`: рёбра с треугольниками навстречу (как
+/// `foldedEdgeCount`) — на два вида. Загиб: треугольники лежат друг на
+/// друге (каждая вершина одного — ближе 0.01 мм к плоскости другого):
+/// плёнка нулевой толщины или вывернутый треугольник — изъян сетки.
+/// Клин: расходятся заметнее — честное тонкое лезвие материала (буква за
+/// краем цилиндра под 11°, вырез вдоль стенки с наклоном 0.03 мм).
+/// (загибы, клинья)
+pub fn fold_kinds(pos: &[f32]) -> (usize, usize) {
+    let mut edges: FxMap<(K, K), Vec<usize>> = FxMap::default();
+    let mut nn: Vec<Option<V3>> = Vec::new();
+    for t in 0..pos.len() / 9 {
+        let o = t * 9;
+        let f = |i: usize| pos[o + i] as f64;
+        let u = [f(3) - f(0), f(4) - f(1), f(5) - f(2)];
+        let v = [f(6) - f(0), f(7) - f(1), f(8) - f(2)];
+        let n = [u[1] * v[2] - u[2] * v[1], u[2] * v[0] - u[0] * v[2], u[0] * v[1] - u[1] * v[0]];
+        let l2 = n[0] * n[0] + n[1] * n[1] + n[2] * n[2];
+        nn.push(if l2 > 1e-18 {
+            let l = l2.sqrt();
+            let s = 1.0 / if l == 0.0 { 1.0 } else { l };
+            Some([n[0] * s, n[1] * s, n[2] * s])
+        } else {
+            None
+        });
+        for e in 0..3 {
+            let (o1, o2) = (o + e * 3, o + ((e + 1) % 3) * 3);
+            let k1 = key_of(pos[o1] as f64, pos[o1 + 1] as f64, pos[o1 + 2] as f64);
+            let k2 = key_of(pos[o2] as f64, pos[o2 + 1] as f64, pos[o2 + 2] as f64);
+            if k1 == k2 {
+                continue;
+            }
+            edges.entry(if k1 < k2 { (k1, k2) } else { (k2, k1) }).or_default().push(t);
+        }
+    }
+    // наибольшее расстояние вершин треугольника t до плоскости треугольника s
+    let off = |t: usize, s: usize, ns: V3| -> f64 {
+        let (a, b) = (t * 9, s * 9);
+        let mut m = 0.0f64;
+        for j in 0..3 {
+            let d = (pos[a + j * 3] as f64 - pos[b] as f64) * ns[0]
+                + (pos[a + j * 3 + 1] as f64 - pos[b + 1] as f64) * ns[1]
+                + (pos[a + j * 3 + 2] as f64 - pos[b + 2] as f64) * ns[2];
+            let d = d.abs();
+            if d > m {
+                m = d;
+            }
+        }
+        m
+    };
+    let (mut folds, mut wedges) = (0, 0);
+    for l in edges.values() {
+        if l.len() == 2 {
+            if let (Some(a), Some(b)) = (nn[l[0]], nn[l[1]]) {
+                if a[0] * b[0] + a[1] * b[1] + a[2] * b[2] < -0.98 {
+                    if off(l[0], l[1], b) < 0.01 && off(l[1], l[0], a) < 0.01 {
+                        folds += 1;
+                    } else {
+                        wedges += 1;
+                    }
+                }
+            }
+        }
+    }
+    (folds, wedges)
+}
+
+/// `dropNeedleFins(pos)`: «плавник» — две иглы (высота над длинной стороной
+/// меньше 0.001 мм) на общем ребре, сложенные друг на друга (нормали
+/// навстречу, как в `foldedEdgeCount`). Обе выбрасываются; Т-стыки вдоль их
+/// линии зашивает вызывающий. Фаска 1 мм на ребре 222 мм полки: такой
+/// плавник длиной 8 мм у нижней кромки фаски. `None` — плавников нет.
+pub fn drop_needle_fins(pos: &[f32]) -> Option<Vec<f32>> {
+    let n_t = pos.len() / 9;
+    let mut edges: FxMap<(K, K), Vec<usize>> = FxMap::default();
+    let mut nn: Vec<Option<V3>> = Vec::with_capacity(n_t);
+    let mut thin: Vec<bool> = Vec::with_capacity(n_t);
+    for t in 0..n_t {
+        let o = t * 9;
+        let f = |i: usize| pos[o + i] as f64;
+        let u = [f(3) - f(0), f(4) - f(1), f(5) - f(2)];
+        let v = [f(6) - f(0), f(7) - f(1), f(8) - f(2)];
+        let w = [f(6) - f(3), f(7) - f(4), f(8) - f(5)];
+        let n = [u[1] * v[2] - u[2] * v[1], u[2] * v[0] - u[0] * v[2], u[0] * v[1] - u[1] * v[0]];
+        let l2 = n[0] * n[0] + n[1] * n[1] + n[2] * n[2];
+        let l = l2.sqrt();
+        nn.push(if l2 > 1e-18 {
+            let s = 1.0 / if l == 0.0 { 1.0 } else { l };
+            Some([n[0] * s, n[1] * s, n[2] * s])
+        } else {
+            None
+        });
+        let len = |a: V3| (a[0] * a[0] + a[1] * a[1] + a[2] * a[2]).sqrt();
+        let m = len(u).max(len(v)).max(len(w));
+        thin.push(m > 0.0 && l / m < 1e-3);
+        for e in 0..3 {
+            let (o1, o2) = (o + e * 3, o + ((e + 1) % 3) * 3);
+            let k1 = key_of(pos[o1] as f64, pos[o1 + 1] as f64, pos[o1 + 2] as f64);
+            let k2 = key_of(pos[o2] as f64, pos[o2 + 1] as f64, pos[o2 + 2] as f64);
+            if k1 == k2 {
+                continue;
+            }
+            edges.entry(if k1 < k2 { (k1, k2) } else { (k2, k1) }).or_default().push(t);
+        }
+    }
+    let mut drop = vec![false; n_t];
+    let mut any = false;
+    for l in edges.values() {
+        if l.len() == 2 && thin[l[0]] && thin[l[1]] {
+            if let (Some(a), Some(b)) = (nn[l[0]], nn[l[1]]) {
+                if a[0] * b[0] + a[1] * b[1] + a[2] * b[2] < -0.98 {
+                    drop[l[0]] = true;
+                    drop[l[1]] = true;
+                    any = true;
+                }
+            }
+        }
+    }
+    if !any {
+        return None;
+    }
+    let mut out = Vec::with_capacity(pos.len());
+    for t in 0..n_t {
+        if !drop[t] {
+            out.extend_from_slice(&pos[t * 9..t * 9 + 9]);
+        }
+    }
+    Some(out)
+}
+
 /// `repairFoldPairs(pos)`: щепка u, сложенная на треугольник t, — t режется
 /// в вершине r щепки, u выпадает, сосед w через ребро x–y режется там же.
 /// `Err` — там, где JS упал бы (у вырожденного треугольника нет третьей
@@ -382,7 +651,7 @@ pub fn solid_bool_finish(out: &[f32], lock: &Lock) -> Result<Vec<f32>, NeedJs> {
 /// Хвост `bevelRoundCore` для одного порядка: `arr` — тело после булевых,
 /// округлённое до 0.001 мм. `healAfterBool`, затем уборка вершин на прямых —
 /// откат, если она открыла рёбра, дала рёбра на три грани или сдвинула объём.
-pub fn bevel_finish(arr: &[f32], prot: &Protect) -> Vec<f32> {
+pub fn bevel_finish(arr: &[f32], prot: &Protect, lock: &Lock) -> Vec<f32> {
     let mut cur = arr.to_vec();
     // healAfterBool
     step(&mut cur, cleanup_mesh);
@@ -418,12 +687,102 @@ pub fn bevel_finish(arr: &[f32], prot: &Protect) -> Vec<f32> {
             }
         }
     }
-    cur
+    // остались загибы — плавник из двух игл: выбросить и зашить Т-стыки,
+    // с теми же условиями
+    let f1 = folded_edge_count(&cur);
+    if f1 > 0 {
+        if let Some(mut r) = drop_needle_fins(&cur) {
+            step(&mut r, |p| heal_tj_loop(p, 60));
+            step(&mut r, cleanup_mesh);
+            let (o0, n0, v0) = (open_edge_count(&cur), non_manifold_edge_count(&cur), volume(&cur));
+            let tol = if 0.05 > (v0.abs() * 1e-5) { 0.05 } else { v0.abs() * 1e-5 };
+            if open_edge_count(&r) <= o0 && non_manifold_edge_count(&r) <= n0 && folded_edge_count(&r) < f1 && (volume(&r) - v0).abs() <= tol {
+                cur = r;
+            }
+        }
+    }
+    tidy_after_bool(&cur, lock).unwrap_or(cur)
+}
+
+/// Чистка щепок после булевой (`tidyAfterBool`): до четырёх проходов
+/// `tidySlivers`, пока число треугольников меняется. Откат, если стало
+/// больше открытых или немногообразных рёбер или загибов, либо объём ушёл
+/// дальше max(0.05, |V|·1e-6) мм³ (дугу скругления двигать нельзя). None —
+/// сетка та же.
+pub fn tidy_after_bool(pos: &[f32], lock: &Lock) -> Option<Vec<f32>> {
+    let (o0, n0, f0, v0) = (open_edge_count(pos), non_manifold_edge_count(pos), folded_edge_count(pos), volume(pos));
+    let mut cur = pos.to_vec();
+    for _ in 0..4 {
+        let n = cur.len();
+        if let Some(t) = tidy_slivers(&cur, 0.05, lock) {
+            cur = t;
+        }
+        if cur.len() == n {
+            break;
+        }
+    }
+    let tol = if 0.05 > v0.abs() * 1e-6 { 0.05 } else { v0.abs() * 1e-6 };
+    if open_edge_count(&cur) > o0 || non_manifold_edge_count(&cur) > n0 || folded_edge_count(&cur) > f0 || (volume(&cur) - v0).abs() > tol {
+        return None;
+    }
+    if cur.as_slice() == pos { None } else { Some(cur) }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn zero_height_tent_is_dissolved() {
+        // вершина a = (0, 0, 0) с тремя треугольниками в плоскости z = 0,
+        // два из них сложены друг на друга: a уходит, остаётся (r1 r2 b)
+        let (a, b, r1, r2) = ([0f32, 0., 0.], [4f32, 10., 0.], [0.5f32, -1., 0.], [0.5f32, -3., 0.]);
+        let mut pos: Vec<f32> = Vec::new();
+        for tri in [[a, b, r1], [b, a, r2], [r2, a, r1]] {
+            for v in tri {
+                pos.extend_from_slice(&v);
+            }
+        }
+        assert!(fold_kinds(&pos).0 > 0);
+        let r = flip_folds(&pos).expect("dissolved");
+        assert_eq!(r.len(), 9);
+        assert_eq!(fold_kinds(&r).0, 0);
+    }
+
+    #[test]
+    fn flat_fold_is_flipped_away() {
+        // квадрат 10×10 в плоскости z = 0 и треугольник, сложенный на соседа:
+        // переворот ребра убирает загиб, площадь та же
+        let fold: Vec<f32> = vec![0., 0., 0., 10., 0., 0., 5., 5., 0., 10., 0., 0., 0., 0., 0., 5., 4., 0.];
+        assert_eq!(fold_kinds(&fold).0, 1);
+        let r = flip_folds(&fold).expect("flipped");
+        assert_eq!(fold_kinds(&r), (0, 0));
+        assert!(flip_folds(&r).is_none());
+    }
+
+    #[test]
+    fn fold_and_wedge_are_told_apart() {
+        // треугольник поверх соседа в той же плоскости — загиб;
+        // те же нормали навстречу, но третья вершина на 0.5 мм выше — клин
+        let fold: Vec<f32> = vec![0., 0., 0., 10., 0., 0., 5., 5., 0., 10., 0., 0., 0., 0., 0., 5., 4., 0.];
+        assert_eq!(fold_kinds(&fold), (1, 0));
+        let wedge: Vec<f32> = vec![0., 0., 0., 10., 0., 0., 5., 5., 0., 10., 0., 0., 0., 0., 0., 5., 4., 0.5];
+        assert_eq!(fold_kinds(&wedge), (0, 1));
+        assert_eq!(folded_edge_count(&wedge), 1);
+    }
+
+    #[test]
+    fn needle_fin_is_dropped() {
+        // две иглы на ребре A-B, сложенные друг на друга, и обычный треугольник
+        let fin: Vec<f32> = vec![
+            0.0, 0.0, 10.0, 8.0, 0.0, 10.0, 3.0, 0.0002, 10.0, // вверх
+            8.0, 0.0, 10.0, 0.0, 0.0, 10.0, 5.0, 0.0001, 10.0, // вниз
+            0.0, 0.0, 0.0, 8.0, 0.0, 0.0, 4.0, 5.0, 0.0,
+        ];
+        let out = drop_needle_fins(&fin).expect("fin found");
+        assert_eq!(out, fin[18..].to_vec());
+        assert!(drop_needle_fins(&out).is_none());
+    }
 
     #[test]
     fn fold_count_on_flat_pair() {

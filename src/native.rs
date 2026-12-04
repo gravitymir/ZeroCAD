@@ -199,14 +199,14 @@ pub fn call(name: &str, args: &Json) -> Result<Json, String> {
             }
             let a64: Vec<f64> = a.iter().map(|&x| x as f64).collect();
             let b64: Vec<f64> = b.iter().map(|&x| x as f64).collect();
-            let out = zc_core::mesh_boolean(&a64, &b64, op).map_err(|_| "the boolean hit a case the core does not handle".to_string())?;
+            let (out, engine) = zc_core::bool_auto(&a64, &b64, op).map_err(|_| "the boolean hit a case the core does not handle".to_string())?;
             if out.is_empty() {
                 return Err("the result is empty".into());
             }
             let fixed = zc_core::solid_bool_finish(&out, &no_lines()).map_err(|_| "the repair after the boolean hit a case the core does not handle".to_string())?;
             let name = args.get("name").and_then(Json::as_str).map(str::to_string).unwrap_or(format!("{}_{op_s}_{}", stem(&pa), stem(&pb)));
             let file = write_mesh(args, &name, &fixed)?;
-            let mut res = vec![("path", Json::Str(file))];
+            let mut res = vec![("path", Json::Str(file)), ("boolean", Json::str(engine))];
             res.extend(state(&fixed));
             Ok(Json::obj(res))
         }

@@ -173,6 +173,13 @@ fn main() {
         .and_then(|s| s.parse::<u16>().ok())
         .unwrap_or(9000);
     let _ = PORT.set(port);
+    // движок булевых модели без вкладки: boolmesh (по умолчанию) или exact —
+    // как zc.boolEngine(...) во вкладке
+    if let Ok(e) = std::env::var("ZC_BOOL_ENGINE") {
+        if !zc_core::set_bool_engine(&e) {
+            eprintln!("ZC_BOOL_ENGINE={e}: нужно boolmesh или exact");
+        }
+    }
     session_load();
     let addr = format!("127.0.0.1:{port}");
     let listener = TcpListener::bind(&addr).unwrap_or_else(|e| {

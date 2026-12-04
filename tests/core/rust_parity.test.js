@@ -203,3 +203,54 @@ test('chords, text carve, solid boolean, bevel: Rust = JS', () => {
   assert.equal(st.errors, 0);
   assert.equal(st.changed, st.runs, 'every call here must change the mesh');
 });
+
+// чистка щепок после булевой (tidyAfterBool): срез плоскостью через
+// отверстия и косые цилиндры даёт рёбра короче 0.05 мм; JS = Rust, в том
+// числе откат по объёму и замкнутости
+test('tidy after boolean: Rust = JS', () => {
+  const fails = [];
+  G.ev('GEOM_BOOL_ENGINE = "exact"; guides.length = 0;');
+  const R = rng(11);
+  let made = 0;
+  for(let k = 0; k < 12; k++){
+    // ящик с косым отверстием, затем срез плоскостью почти у вершин отверстия
+    const a = [5 + R() * 10, 5 + R() * 10, -5], b = [5 + R() * 10, 5 + R() * 10, 25];
+    const raw = G.ctx.meshBoolean(box(0, 0, 0, 20, 20, 20), frustum(a, b, 2 + R() * 3, 2 + R() * 3, 12 + Math.floor(R() * 20)), 'subtract');
+    const T = [];
+    for(let i = 0; i < raw.length; i += 9) T.push([V(raw[i], raw[i+1], raw[i+2]), V(raw[i+3], raw[i+4], raw[i+5]), V(raw[i+6], raw[i+7], raw[i+8])]);
+    const z = 3 + R() * 14;
+    const cut = G.ctx.meshBoolean(T, box(-5, -5, z, 25, 25, 30), 'subtract');
+    if(!cut.length) continue;
+    made++;
+    same(Array.from(cut), () => G.ctx.tidyAfterBool(), 'tidyAfterBool ' + k, fails);
+  }
+  assert.ok(made >= 8, 'meshes: ' + made);
+  assert.deepEqual(fails, []);
+  const st = statOf();
+  console.log('tidyAfterBool:', JSON.stringify(st));
+  assert.equal(st.errors, 0);
+  assert.ok(st.changed >= 4, 'tidy must change some of the meshes: ' + st.changed);
+});
+
+// вырез поперёк шва полки (y = 136): линия пересечения на неплоской
+// передней грани идёт почти коллинеарными точками, хорды earcut поверх неё
+// склеивали куски бруска по обе стороны — выбрасывался весь брусок, и тело
+// оставалось открытым (объём 2282 вместо ~135 000). JS = Rust и объём верный
+test('boolean across the shelf seam: Rust = JS and the body stays', () => {
+  const fs = require('fs'), path = require('path');
+  const stl = f => { const b = fs.readFileSync(path.join(__dirname, '..', '..', 'core', 'tests', 'fixtures_seam', f));
+    const n = b.readUInt32LE(80), out = [];
+    for(let i = 0; i < n; i++){ const o = 84 + i * 50 + 12, v = k => b.readFloatLE(o + k * 4);
+      out.push([V(v(0), v(1), v(2)), V(v(3), v(4), v(5)), V(v(6), v(7), v(8))]); }
+    return out; };
+  const body = stl('body.stl'), tool = stl('tool_long.stl');
+  const vol = a => { let s = 0; for(let i = 0; i < a.length; i += 9)
+    s += a[i]*(a[i+4]*a[i+8]-a[i+5]*a[i+7]) - a[i+1]*(a[i+3]*a[i+8]-a[i+5]*a[i+6]) + a[i+2]*(a[i+3]*a[i+7]-a[i+4]*a[i+6]);
+    return s / 6; };
+  G.ev('GEOM_RUST = false'); const js = G.ctx.meshBoolean(body, tool, 'subtract');
+  G.ev('GEOM_RUST = true'); const rs = G.ctx.meshBoolean(body, tool, 'subtract');
+  assert.equal(G.ctx.__hash(js), G.ctx.__hash(rs));
+  const flat0 = new Float32Array(body.length * 9); body.forEach((t, i) => t.forEach((p, j) => flat0.set([p.x, p.y, p.z], i * 9 + j * 3)));
+  const removed = vol(flat0) - vol(js);
+  assert.ok(Math.abs(removed - 3753.4) < 5, 'removed ' + removed);
+});

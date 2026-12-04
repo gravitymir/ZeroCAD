@@ -1,0 +1,1051 @@
+//! Булевы через boolmesh — Manifold (elalish/manifold), переписанный на чистом
+//! Rust (крейт boolmesh, MPL-2.0). По построению выдаёт замкнутое
+//! многообразное тело: без щелей и рёбер на трёх гранях, которые оставляет
+//! `mesh_boolean` и потом лечит ремонт.
+//!
+//! Один и тот же код считает во вкладке (zc_core.wasm, `zc_manifold_boolean`)
+//! и на сервере (нативно, `bool_auto`) — бит в бит, как остальное ядро.
+//!
+//! Вход — наши треугольники: вершины склеиваются по `key_of` (0.001 мм, как
+//! во всём ядре), вырожденные выбрасываются, вывернутые треугольники
+//! (все три ребра встречают соседа в том же направлении) переворачиваются.
+//! Тело после этого не замкнуто или ребро у четырёх граней (тела касаются
+//! ребром — Manifold такое принимал и терял объём) — `None`, считает
+//! `mesh_boolean`.
+
+use crate::boolean::{mesh_boolean, NeedJs, Op};
+use crate::{key_of, FxMap};
+use boolmesh::prelude::{compute_boolean, Manifold, OpType};
+use std::sync::atomic::{AtomicU8, Ordering};
+
+type K = (i64, i64, i64);
+
+/// Треугольники → вершины (первая встреченная точка ключа) и номера.
+fn index(tris: &[f64]) -> (Vec<f64>, Vec<usize>) {
+    let mut ids: FxMap<K, usize> = FxMap::default();
+    let mut pos: Vec<f64> = Vec::new();
+    let mut idx: Vec<usize> = Vec::with_capacity(tris.len() / 3);
+    for t in tris.chunks_exact(9) {
+        let mut c = [0usize; 3];
+        for j in 0..3 {
+            let (x, y, z) = (t[j * 3], t[j * 3 + 1], t[j * 3 + 2]);
+            let n = pos.len() / 3;
+            let id = *ids.entry(key_of(x, y, z)).or_insert_with(|| {
+                pos.extend_from_slice(&[x, y, z]);
+                n
+            });
+            c[j] = id;
+        }
+        if c[0] == c[1] || c[1] == c[2] || c[2] == c[0] {
+            continue;
+        }
+        idx.extend_from_slice(&c);
+    }
+    (pos, idx)
+}
+
+/// Вывернутый треугольник: каждое его направленное ребро уже есть у соседа,
+/// а встречного нет — переворачиваем (почти вырожденные треугольники после
+/// прошлых операций, их не ловит folded_edge_count). До четырёх проходов.
+fn fix_orientation(idx: &mut [usize]) {
+    for _ in 0..4 {
+        let mut d: FxMap<(usize, usize), u32> = FxMap::default();
+        for t in idx.chunks_exact(3) {
+            for e in 0..3 {
+                *d.entry((t[e], t[(e + 1) % 3])).or_insert(0) += 1;
+            }
+        }
+        let mut flips = Vec::new();
+        for (i, t) in idx.chunks_exact(3).enumerate() {
+            let bad = (0..3).all(|e| {
+                let (a, b) = (t[e], t[(e + 1) % 3]);
+                d.get(&(a, b)).copied().unwrap_or(0) > 1 && !d.contains_key(&(b, a))
+            });
+            if bad {
+                flips.push(i);
+            }
+        }
+        if flips.is_empty() {
+            return;
+        }
+        for i in flips {
+            idx.swap(i * 3 + 1, i * 3 + 2);
+        }
+    }
+}
+
+/// Каждое ребро — ровно у двух треугольников, обходящих его навстречу
+/// (как manifoldOf в geom.js).
+fn closed_two_manifold(idx: &[usize]) -> bool {
+    let mut uses: FxMap<(usize, usize), u32> = FxMap::default();
+    for t in idx.chunks_exact(3) {
+        for e in 0..3 {
+            let (a, b) = (t[e], t[(e + 1) % 3]);
+            let k = if a < b { (a, b) } else { (b, a) };
+            *uses.entry(k).or_insert(0) += if a < b { 1 } else { 1000 };
+        }
+    }
+    !uses.is_empty() && uses.values().all(|&u| u == 1001)
+}
+
+fn solid(tris: &[f64]) -> Option<Manifold> {
+    let (pos, mut idx) = index(tris);
+    fix_orientation(&mut idx);
+    if !closed_two_manifold(&idx) {
+        return None;
+    }
+    Manifold::new(&pos, &idx).ok()
+}
+
+/// Ключ склейки точки результата: по координатам f32, как их увидит модель.
+fn key32(p: [f64; 3]) -> K {
+    key_of(p[0] as f32 as f64, p[1] as f32 as f64, p[2] as f32 as f64)
+}
+
+/// Результат boolmesh переводится во float32 и склеивается по `key_of`
+/// (0.001 мм): точки с одним ключом сливаются. Если такие точки соединены
+/// ребром, это ребро схлопывается здесь же, в топологии: оба треугольника
+/// у ребра уходят, а вторая точка заменяется первой. Схлопывание делается
+/// только при условии связи: общие соседи концов ребра — ровно две вершины
+/// напротив него. Иначе слияние дало бы ребро на трёх гранях; такое ребро
+/// оставляем как есть. Короткие рёбра идут от коротких к длинным, поэтому
+/// группы из трёх и больше точек схлопываются цепочкой.
+/// Возвращает число схлопнутых рёбер.
+fn collapse_same_key(ps: &[[f64; 3]], tris: &mut Vec<[usize; 3]>) -> usize {
+    let keys: Vec<K> = ps.iter().map(|&p| key32(p)).collect();
+    let mut cand: Vec<(usize, usize)> = Vec::new();
+    for t in tris.iter() {
+        for e in 0..3 {
+            let (a, b) = (t[e], t[(e + 1) % 3]);
+            if a < b && keys[a] == keys[b] {
+                cand.push((a, b));
+            }
+        }
+    }
+    collapse_edges(ps, tris, cand, false)
+}
+
+/// Иглы — треугольники нулевой площади (по `cross32`) с ребром короче
+/// 0.05 мм: это ребро схлопываем, если ни один треугольник веера
+/// сдвигаемой точки не перевернётся и не станет плоским.
+fn collapse_needles(ps: &[[f64; 3]], tris: &mut Vec<[usize; 3]>) -> usize {
+    let len = |a: usize, b: usize| (0..3).map(|k| (ps[a][k] - ps[b][k]).powi(2)).sum::<f64>();
+    let mut cand: Vec<(usize, usize)> = Vec::new();
+    for t in tris.iter() {
+        if cross32(ps, t).1 >= 1e-6 {
+            continue;
+        }
+        let e = (0..3).min_by(|&x, &y| len(t[x], t[(x + 1) % 3]).total_cmp(&len(t[y], t[(y + 1) % 3]))).unwrap();
+        let (a, b) = (t[e], t[(e + 1) % 3]);
+        if len(a, b) < 2.5e-3 {
+            cand.push((a.min(b), a.max(b)));
+        }
+    }
+    collapse_edges(ps, tris, cand, true)
+}
+
+/// Схлопывает рёбра-кандидаты от коротких к длинным: оба треугольника у
+/// ребра уходят, вторая точка заменяется первой. Только при условии связи —
+/// общие соседи концов ребра ровно две вершины напротив него, иначе вышло бы
+/// ребро на трёх гранях. Возвращает число схлопнутых рёбер.
+fn collapse_edges(ps: &[[f64; 3]], tris: &mut Vec<[usize; 3]>, pairs: Vec<(usize, usize)>, guard: bool) -> usize {
+    let nv = ps.len();
+    let mut cand: Vec<(f64, usize, usize)> = pairs
+        .into_iter()
+        .map(|(a, b)| ((0..3).map(|i| (ps[a][i] - ps[b][i]).powi(2)).sum::<f64>(), a, b))
+        .collect();
+    if cand.is_empty() {
+        return 0;
+    }
+    cand.sort_by(|x, y| x.0.total_cmp(&y.0).then(x.1.cmp(&y.1)).then(x.2.cmp(&y.2)));
+    cand.dedup_by(|x, y| x.1 == y.1 && x.2 == y.2);
+    let mut vt: Vec<Vec<usize>> = vec![Vec::new(); nv];
+    for (i, t) in tris.iter().enumerate() {
+        for &v in t {
+            vt[v].push(i);
+        }
+    }
+    let mut alive = vec![true; tris.len()];
+    let mut rep: Vec<usize> = (0..nv).collect();
+    let find = |rep: &Vec<usize>, mut v: usize| {
+        while rep[v] != v {
+            v = rep[v];
+        }
+        v
+    };
+    let mut done = 0;
+    for &(_, a0, b0) in &cand {
+        let (a, b) = (find(&rep, a0), find(&rep, b0));
+        if a == b {
+            continue;
+        }
+        let (a, b) = (a.min(b), a.max(b));
+        let ta: Vec<usize> = vt[a].iter().copied().filter(|&i| alive[i]).collect();
+        let tb: Vec<usize> = vt[b].iter().copied().filter(|&i| alive[i]).collect();
+        let shared: Vec<usize> = ta.iter().copied().filter(|i| tb.contains(i)).collect();
+        if shared.len() != 2 {
+            continue;
+        }
+        let apex: Vec<usize> = shared
+            .iter()
+            .map(|&i| tris[i].iter().copied().find(|&v| v != a && v != b).unwrap())
+            .collect();
+        if apex[0] == apex[1] {
+            continue;
+        }
+        let nb = |ts: &[usize], me: usize| {
+            let mut n: Vec<usize> = ts.iter().flat_map(|&i| tris[i]).filter(|&v| v != me).collect();
+            n.sort_unstable();
+            n.dedup();
+            n
+        };
+        let (na, nbb) = (nb(&ta, a), nb(&tb, b));
+        let common = na.iter().filter(|v| **v != b && nbb.contains(v)).count();
+        if common != 2 {
+            continue;
+        }
+        // С защитой: какую точку двигать — первую, где веер не
+        // переворачивается и не становится плоским.
+        let (a, b, tb) = if !guard {
+            (a, b, tb)
+        } else {
+            let ok = |keep: usize, go: usize, ts: &[usize]| {
+                ts.iter().filter(|i| !shared.contains(i)).all(|&i| {
+                    let (n0, l0) = cross32(ps, &tris[i]);
+                    let t2 = tris[i].map(|v| if v == go { keep } else { v });
+                    let (n1, l1) = cross32(ps, &t2);
+                    n0[0] * n1[0] + n0[1] * n1[1] + n0[2] * n1[2] > 0.0 && l1 >= l0.min(1e-6)
+                })
+            };
+            if ok(a, b, &tb) {
+                (a, b, tb)
+            } else if ok(b, a, &ta) {
+                (b, a, ta)
+            } else {
+                continue;
+            }
+        };
+        for &i in &shared {
+            alive[i] = false;
+        }
+        for &i in &tb {
+            if alive[i] {
+                for v in tris[i].iter_mut() {
+                    if *v == b {
+                        *v = a;
+                    }
+                }
+                vt[a].push(i);
+            }
+        }
+        vt[b].clear();
+        rep[b] = a;
+        done += 1;
+    }
+    let mut k = 0;
+    for i in 0..tris.len() {
+        if alive[i] {
+            tris[k] = tris[i];
+            k += 1;
+        }
+    }
+    tris.truncate(k);
+    done
+}
+
+/// Тела касаются точкой или ребром (зеркальная копия встаёт вплотную к
+/// оригиналу): Manifold держит там две вершины в одном месте, а склейка по
+/// ключу слила бы их в ребро на трёх-четырёх гранях. Каждую такую вершину
+/// сдвигаем на 1 мкм прочь от общей середины вееров группы, вдоль своего
+/// листа, — ключи становятся разными. Сдвиг только туда, где ни один
+/// треугольник веера не переворачивается. Возвращает число раздвинутых
+/// вершин.
+fn split_pinches(ps: &mut [[f64; 3]], tris: &[[usize; 3]]) -> usize {
+    let mut used = vec![false; ps.len()];
+    for t in tris {
+        for &v in t {
+            used[v] = true;
+        }
+    }
+    let mut g: FxMap<K, Vec<usize>> = FxMap::default();
+    for (i, &p) in ps.iter().enumerate() {
+        if used[i] {
+            g.entry(key32(p)).or_default().push(i);
+        }
+    }
+    let mut groups: Vec<Vec<usize>> = g.into_values().filter(|v| v.len() > 1).collect();
+    if groups.is_empty() {
+        return 0;
+    }
+    groups.sort_unstable();
+    let mut want = vec![false; ps.len()];
+    for v in groups.iter().flatten() {
+        want[*v] = true;
+    }
+    // Направление — к середине соседей по вееру: вдоль своего листа, прочь
+    // от точки касания.
+    let mut c = vec![[0.0f64; 4]; ps.len()];
+    for t in tris {
+        for e in 0..3 {
+            let v = t[e];
+            if want[v] {
+                for o in [t[(e + 1) % 3], t[(e + 2) % 3]] {
+                    for i in 0..3 {
+                        c[v][i] += ps[o][i];
+                    }
+                    c[v][3] += 1.0;
+                }
+            }
+        }
+    }
+    // 1 мкм на сторону: две точки расходятся на 2 мкм, ключи по 0.001 мм
+    // становятся разными по какой-то оси (2/√3 > 1).
+    let step = 0.001;
+    let mut fan: FxMap<usize, Vec<usize>> = FxMap::default();
+    for (i, t) in tris.iter().enumerate() {
+        for &v in t {
+            if want[v] {
+                fan.entry(v).or_default().push(i);
+            }
+        }
+    }
+    let nrm = |ps: &[[f64; 3]], t: &[usize; 3]| {
+        let (a, b, c) = (ps[t[0]], ps[t[1]], ps[t[2]]);
+        let u = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
+        let w = [c[0] - a[0], c[1] - a[1], c[2] - a[2]];
+        [u[1] * w[2] - u[2] * w[1], u[2] * w[0] - u[0] * w[2], u[0] * w[1] - u[1] * w[0]]
+    };
+    let dot = |a: [f64; 3], b: [f64; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+    let mut moved = 0;
+    for gr in &groups {
+        let cen = |v: usize| [c[v][0] / c[v][3], c[v][1] / c[v][3], c[v][2] / c[v][3]];
+        let live: Vec<usize> = gr.iter().copied().filter(|&v| c[v][3] > 0.0).collect();
+        if live.len() < 2 {
+            continue;
+        }
+        let mut m = [0.0f64; 3];
+        for &v in &live {
+            let q = cen(v);
+            for i in 0..3 {
+                m[i] += q[i] / live.len() as f64;
+            }
+        }
+        for &v in &live {
+            let q = cen(v);
+            let d = [q[0] - m[0], q[1] - m[1], q[2] - m[2]];
+            // Кандидаты: от общей середины, затем к каждому соседу по вееру
+            // (ближе к первому — раньше). Берём первый, где ни один
+            // треугольник веера не переворачивается.
+            let mut cands: Vec<[f64; 3]> = vec![d];
+            let ft = fan.get(&v).cloned().unwrap_or_default();
+            let mut nbr: Vec<usize> = ft.iter().flat_map(|&i| tris[i]).filter(|&o| o != v).collect();
+            nbr.sort_unstable();
+            nbr.dedup();
+            let mut dirs: Vec<(f64, [f64; 3])> = nbr
+                .iter()
+                .map(|&o| [ps[o][0] - ps[v][0], ps[o][1] - ps[v][1], ps[o][2] - ps[v][2]])
+                .filter(|e| dot(*e, *e) > 0.0)
+                .map(|e| {
+                    let l = dot(e, e).sqrt();
+                    let e = [e[0] / l, e[1] / l, e[2] / l];
+                    let dl = dot(d, d).sqrt().max(1e-300);
+                    (-dot(e, d) / dl, e)
+                })
+                .collect();
+            dirs.sort_by(|a, b| a.0.total_cmp(&b.0));
+            cands.extend(dirs.into_iter().filter(|x| x.0 < 0.0).map(|x| x.1));
+            let p0 = ps[v];
+            let n0: Vec<[f64; 3]> = ft.iter().map(|&i| nrm(ps, &tris[i])).collect();
+            let mut ok = false;
+            for e in cands {
+                let l = dot(e, e).sqrt();
+                if l == 0.0 {
+                    continue;
+                }
+                for i in 0..3 {
+                    ps[v][i] = p0[i] + e[i] / l * step;
+                }
+                if ft.iter().zip(&n0).all(|(&i, &a)| dot(nrm(ps, &tris[i]), a) > 0.0) {
+                    ok = true;
+                    break;
+                }
+            }
+            if ok {
+                moved += 1;
+            } else {
+                ps[v] = p0;
+            }
+        }
+    }
+    moved
+}
+
+/// Удвоенная площадь треугольника по координатам f32, как `degenerate` в
+/// cracks.rs: меньше 1e-6 — ядро считает треугольник вырожденным и его
+/// рёбра открытыми.
+fn cross32(ps: &[[f64; 3]], t: &[usize; 3]) -> ([f64; 3], f64) {
+    let q = |v: usize| ps[v].map(|x| x as f32 as f64);
+    let (a, b, c) = (q(t[0]), q(t[1]), q(t[2]));
+    let u = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
+    let w = [c[0] - a[0], c[1] - a[1], c[2] - a[2]];
+    let n = [u[1] * w[2] - u[2] * w[1], u[2] * w[0] - u[0] * w[2], u[0] * w[1] - u[1] * w[0]];
+    (n, crate::js_hypot3(n[0], n[1], n[2]))
+}
+
+/// Колпачки — треугольники нулевой площади, у которых вершина лежит на
+/// противоположном ребре (Т-стык, разрешённый плоским треугольником).
+/// Переворачиваем их длинное ребро: колпачок и сосед за этим ребром
+/// становятся двумя треугольниками соседа, разрезанного в точке колпачка.
+/// Переворот только если новое ребро ещё не занято, оба новых треугольника
+/// не вырождены и смотрят туда же, куда сосед. Возвращает число переворотов.
+fn flip_caps(ps: &[[f64; 3]], tris: &mut Vec<[usize; 3]>) -> usize {
+    let mut flips = 0;
+    for _ in 0..8 {
+        let mut he: FxMap<(usize, usize), usize> = FxMap::default();
+        for (i, t) in tris.iter().enumerate() {
+            for e in 0..3 {
+                he.insert((t[e], t[(e + 1) % 3]), i);
+            }
+        }
+        let mut busy = vec![false; tris.len()];
+        let mut n = 0;
+        for i in 0..tris.len() {
+            if busy[i] || cross32(ps, &tris[i]).1 >= 1e-6 {
+                continue;
+            }
+            let t = tris[i];
+            let len = |a: usize, b: usize| (0..3).map(|k| (ps[a][k] - ps[b][k]).powi(2)).sum::<f64>();
+            let mut es = [0usize, 1, 2];
+            es.sort_by(|&x, &y| len(t[y], t[(y + 1) % 3]).total_cmp(&len(t[x], t[(x + 1) % 3])));
+            'edge: for e in es {
+                let (a, b, c) = (t[e], t[(e + 1) % 3], t[(e + 2) % 3]);
+                let Some(&j) = he.get(&(b, a)) else { continue };
+                if busy[j] || j == i {
+                    continue 'edge;
+                }
+                let u = tris[j];
+                let Some(&d) = u.iter().find(|&&v| v != a && v != b) else { continue };
+                if d == c || he.contains_key(&(c, d)) || he.contains_key(&(d, c)) {
+                    continue 'edge;
+                }
+                let (nu, lu) = cross32(ps, &u);
+                if lu < 1e-6 {
+                    continue 'edge;
+                }
+                let t1 = [a, d, c];
+                let t2 = [d, b, c];
+                let (n1, l1) = cross32(ps, &t1);
+                let (n2, l2) = cross32(ps, &t2);
+                let dot = |x: [f64; 3], y: [f64; 3]| x[0] * y[0] + x[1] * y[1] + x[2] * y[2];
+                let lt = cross32(ps, &t).1;
+                if l1.min(l2) <= lt || dot(n1, nu) <= 0.0 || dot(n2, nu) <= 0.0 {
+                    continue 'edge;
+                }
+                tris[i] = t1;
+                tris[j] = t2;
+                busy[i] = true;
+                busy[j] = true;
+                for k in 0..3 {
+                    he.remove(&(t[k], t[(k + 1) % 3]));
+                    he.remove(&(u[k], u[(k + 1) % 3]));
+                }
+                for (x, tt) in [(i, t1), (j, t2)] {
+                    for k in 0..3 {
+                        he.insert((tt[k], tt[(k + 1) % 3]), x);
+                    }
+                }
+    n += 1;
+                break;
+            }
+        }
+        flips += n;
+        if n == 0 {
+            break;
+        }
+    }
+    flips
+}
+
+/// Плавники — два плоских треугольника спина к спине у общего ребра
+/// (линия касания тела и его копии): (a,b,c) и (b,a,d), где c и d — одна
+/// точка (ближе 0.001 мм). Удаляем оба и сливаем d в c: соседи по рёбрам
+/// b-c/c-a и a-d/d-b встают друг против друга. Только если у c и d нет
+/// общих соседей, кроме a и b, (иначе вышло бы ребро на трёх гранях). Возвращает
+/// число застёгнутых пар.
+fn zip_fins(ps: &[[f64; 3]], tris: &mut Vec<[usize; 3]>) -> usize {
+    let mut zips = 0;
+    for _ in 0..8 {
+        let mut he: FxMap<(usize, usize), usize> = FxMap::default();
+        let mut vt: FxMap<usize, Vec<usize>> = FxMap::default();
+        for (i, t) in tris.iter().enumerate() {
+            for e in 0..3 {
+                he.insert((t[e], t[(e + 1) % 3]), i);
+                vt.entry(t[e]).or_default().push(i);
+            }
+        }
+        let mut dead = vec![false; tris.len()];
+        let mut touched = vec![false; tris.len()];
+        let mut ren: FxMap<usize, usize> = FxMap::default();
+        let mut n = 0;
+        for i in 0..tris.len() {
+            if touched[i] || cross32(ps, &tris[i]).1 >= 1e-6 {
+                continue;
+            }
+            let t = tris[i];
+            for e in 0..3 {
+                let (a, b, c) = (t[e], t[(e + 1) % 3], t[(e + 2) % 3]);
+                let Some(&j) = he.get(&(b, a)) else { continue };
+                if j == i || touched[j] || cross32(ps, &tris[j]).1 >= 1e-6 {
+                    continue;
+                }
+                let u = tris[j];
+                let Some(&d) = u.iter().find(|&&v| v != a && v != b) else { continue };
+                let dist = (0..3).map(|k| (ps[c][k] - ps[d][k]).powi(2)).sum::<f64>().sqrt();
+                if dist >= 1e-3 {
+                    continue;
+                }
+                // все треугольники вокруг c и d не тронуты в этом проходе
+                let around: Vec<usize> = vt[&c].iter().chain(vt[&d].iter()).copied().collect();
+                if around.iter().any(|&x| touched[x]) {
+                    continue;
+                }
+                if c != d {
+                    let nb = |v: usize| {
+                        let mut s: Vec<usize> = vt[&v]
+                            .iter()
+                            .filter(|&&x| x != i && x != j)
+                            .flat_map(|&x| tris[x])
+                            .filter(|&w| w != v)
+                            .collect();
+                        s.sort_unstable();
+                        s.dedup();
+                        s
+                    };
+                    let (nc, nd) = (nb(c), nb(d));
+                    if nc.iter().any(|w| *w != a && *w != b && nd.contains(w)) || nc.contains(&d) {
+                        continue;
+                    }
+                    ren.insert(d, c);
+                }
+                dead[i] = true;
+                dead[j] = true;
+                for &x in &around {
+                    touched[x] = true;
+                }
+                touched[i] = true;
+                touched[j] = true;
+                n += 1;
+                break;
+            }
+        }
+        if n == 0 {
+            break;
+        }
+        let mut k = 0;
+        for i in 0..tris.len() {
+            if !dead[i] {
+                let mut t = tris[i];
+                for v in t.iter_mut() {
+                    if let Some(&w) = ren.get(v) {
+                        *v = w;
+                    }
+                }
+                tris[k] = t;
+                k += 1;
+            }
+        }
+        tris.truncate(k);
+        zips += n;
+    }
+    zips
+}
+
+/// Точка с тремя соседями, у которой один из трёх треугольников плоский:
+/// три треугольника заменяем одним по соседям (точка уходит). Только если
+/// она ближе 0.001 мм к плоскости нового треугольника, а он сам не плоский
+/// и смотрит туда же, куда её веер. Возвращает число убранных точек.
+fn drop_valence3(ps: &[[f64; 3]], tris: &mut Vec<[usize; 3]>) -> usize {
+    let mut vt: FxMap<usize, Vec<usize>> = FxMap::default();
+    for (i, t) in tris.iter().enumerate() {
+        for &v in t {
+            vt.entry(v).or_default().push(i);
+        }
+    }
+    let mut dead = vec![false; tris.len()];
+    let mut add: Vec<[usize; 3]> = Vec::new();
+    let mut n = 0;
+    for i in 0..tris.len() {
+        if dead[i] || cross32(ps, &tris[i]).1 >= 1e-6 {
+            continue;
+        }
+        for &v in &tris[i] {
+            let fan = &vt[&v];
+            if fan.len() != 3 || fan.iter().any(|&x| dead[x]) {
+                continue;
+            }
+            // край веера: у каждого треугольника ребро напротив v
+            let rim: Vec<(usize, usize)> = fan
+                .iter()
+                .map(|&x| {
+                    let t = tris[x];
+                    let k = t.iter().position(|&w| w == v).unwrap();
+                    (t[(k + 1) % 3], t[(k + 2) % 3])
+                })
+                .collect();
+            let (p, q) = rim[0];
+            let Some(&(_, r)) = rim.iter().find(|e| e.0 == q) else { continue };
+            if !rim.iter().any(|e| *e == (r, p)) || r == p {
+                continue;
+            }
+            let nt = [p, q, r];
+            let (nn, ln) = cross32(ps, &nt);
+            if ln < 1e-6 {
+                continue;
+            }
+            let mut sum = [0.0; 3];
+            for &x in fan {
+                let (m, _) = cross32(ps, &tris[x]);
+                for k in 0..3 {
+                    sum[k] += m[k];
+                }
+            }
+            if sum[0] * nn[0] + sum[1] * nn[1] + sum[2] * nn[2] <= 0.0 {
+                continue;
+            }
+            let a = ps[p];
+            let h = ((ps[v][0] - a[0]) * nn[0] + (ps[v][1] - a[1]) * nn[1] + (ps[v][2] - a[2]) * nn[2]).abs() / ln;
+            if h >= 1e-3 {
+                continue;
+            }
+            for &x in fan {
+                dead[x] = true;
+            }
+            add.push(nt);
+            n += 1;
+            break;
+        }
+    }
+    if n > 0 {
+        let mut k = 0;
+        for i in 0..tris.len() {
+            if !dead[i] {
+                tris[k] = tris[i];
+                k += 1;
+            }
+        }
+        tris.truncate(k);
+        tris.extend(add);
+    }
+    n
+}
+
+/// Плоская область — связный кусок треугольников нулевой площади, лежащих
+/// на одной прямой (линия, где тело касается своей копии). Её граница —
+/// две цепочки точек вдоль прямой, туда и обратно. Область убираем, точки
+/// двух цепочек в одном месте (ближе 0.001 мм) сливаем, а треугольник
+/// снаружи, ребро которого перекрывает точки другой цепочки, режем в них
+/// веером. Геометрия не меняется. Каждая область проверяется: сетка должна
+/// остаться замкнутой (каждое ребро у двух треугольников навстречу), иначе
+/// откат. Возвращает число застёгнутых областей.
+fn zip_flat_regions(ps: &[[f64; 3]], tris: &mut Vec<[usize; 3]>) -> usize {
+    let deg: Vec<bool> = tris.iter().map(|t| cross32(ps, t).1 < 1e-6).collect();
+    if !deg.iter().any(|&d| d) {
+        return 0;
+    }
+    let mut he: FxMap<(usize, usize), usize> = FxMap::default();
+    for (i, t) in tris.iter().enumerate() {
+        for e in 0..3 {
+            he.insert((t[e], t[(e + 1) % 3]), i);
+        }
+    }
+    // связные куски плоских треугольников
+    let mut comp = vec![usize::MAX; tris.len()];
+    let mut regions: Vec<Vec<usize>> = Vec::new();
+    for s0 in 0..tris.len() {
+        if !deg[s0] || comp[s0] != usize::MAX {
+            continue;
+        }
+        let id = regions.len();
+        let mut st = vec![s0];
+        let mut reg = Vec::new();
+        comp[s0] = id;
+        while let Some(i) = st.pop() {
+            reg.push(i);
+            let t = tris[i];
+            for e in 0..3 {
+                if let Some(&j) = he.get(&(t[(e + 1) % 3], t[e])) {
+                    if deg[j] && comp[j] == usize::MAX {
+                        comp[j] = id;
+                        st.push(j);
+                    }
+                }
+            }
+        }
+        regions.push(reg);
+    }
+    let mut done = 0;
+    for reg in &regions {
+        let mut trial = tris.clone();
+        if zip_one_region(ps, &mut trial, reg, &he) && closed_two_manifold(&trial.concat()) {
+            *tris = trial;
+            done += 1;
+            // номера треугольников сдвинулись — остальные области в следующий раз
+            break;
+        }
+    }
+    done
+}
+
+fn zip_one_region(ps: &[[f64; 3]], tris: &mut Vec<[usize; 3]>, reg: &[usize], he: &FxMap<(usize, usize), usize>) -> bool {
+    let inreg: std::collections::HashSet<usize> = reg.iter().copied().collect();
+    // граница: направленные рёбра куска, у которых сосед снаружи
+    let mut next: FxMap<usize, usize> = FxMap::default();
+    let mut outside: FxMap<(usize, usize), usize> = FxMap::default();
+    for &i in reg {
+        let t = tris[i];
+        for e in 0..3 {
+            let (a, b) = (t[e], t[(e + 1) % 3]);
+            match he.get(&(b, a)) {
+                Some(&j) if inreg.contains(&j) => {}
+                Some(&j) => {
+                    if next.insert(a, b).is_some() {
+                        return false;
+                    }
+                    outside.insert((a, b), j);
+                }
+                None => return false,
+            }
+        }
+    }
+    if next.len() < 3 {
+        return false;
+    }
+    // одна петля
+    let start = *next.keys().min().unwrap();
+    let mut lp = vec![start];
+    let mut v = next[&start];
+    while v != start {
+        if lp.len() > next.len() {
+            return false;
+        }
+        lp.push(v);
+        let Some(&w) = next.get(&v) else { return false };
+        v = w;
+    }
+    if lp.len() != next.len() {
+        return false;
+    }
+    // прямая: от первой точки к самой дальней
+    let p0 = ps[lp[0]];
+    let far = *lp
+        .iter()
+        .max_by(|&&x, &&y| {
+            let d = |v: usize| (0..3).map(|k| (ps[v][k] - p0[k]).powi(2)).sum::<f64>();
+            d(x).total_cmp(&d(y))
+        })
+        .unwrap();
+    let dir = [ps[far][0] - p0[0], ps[far][1] - p0[1], ps[far][2] - p0[2]];
+    let dl = (dir[0] * dir[0] + dir[1] * dir[1] + dir[2] * dir[2]).sqrt();
+    if dl < 1e-3 {
+        return false;
+    }
+    let dir = dir.map(|x| x / dl);
+    let sv = |v: usize| (0..3).map(|k| (ps[v][k] - p0[k]) * dir[k]).sum::<f64>();
+    for &v in &lp {
+        let s = sv(v);
+        let off = (0..3).map(|k| (ps[v][k] - p0[k] - s * dir[k]).powi(2)).sum::<f64>().sqrt();
+        if off > 1e-3 {
+            return false;
+        }
+    }
+    // две монотонные цепочки: от минимума к максимуму и обратно
+    let n = lp.len();
+    let imin = (0..n).min_by(|&x, &y| sv(lp[x]).total_cmp(&sv(lp[y]))).unwrap();
+    let rot: Vec<usize> = (0..n).map(|k| lp[(imin + k) % n]).collect();
+    let imax = (0..n).max_by(|&x, &y| sv(rot[x]).total_cmp(&sv(rot[y]))).unwrap();
+    let up = &rot[..=imax];
+    let mut down: Vec<usize> = rot[imax..].to_vec();
+    down.push(rot[0]);
+    if !up.windows(2).all(|w| sv(w[1]) > sv(w[0])) || !down.windows(2).all(|w| sv(w[1]) < sv(w[0])) {
+        return false;
+    }
+    // станции: точки обеих цепочек, слитые по 0.001 мм
+    let mut all: Vec<usize> = rot.clone();
+    all.sort_by(|&x, &y| sv(x).total_cmp(&sv(y)));
+    let mut rep: FxMap<usize, usize> = FxMap::default();
+    let mut stations: Vec<(f64, usize)> = Vec::new();
+    for &v in &all {
+        let s = sv(v);
+        match stations.last() {
+            Some(&(s0, r)) if s - s0 < 1e-3 => {
+                rep.insert(v, r);
+            }
+            _ => {
+                stations.push((s, v));
+                rep.insert(v, v);
+            }
+        }
+    }
+    // в одной цепочке две точки на одной станции — не застёгиваем
+    for ch in [up, &down[..]] {
+        if ch.windows(2).any(|w| rep[&w[0]] == rep[&w[1]]) {
+            return false;
+        }
+    }
+    let mut dead: std::collections::HashSet<usize> = inreg.clone();
+    let mut add: Vec<[usize; 3]> = Vec::new();
+    let mut outside: Vec<((usize, usize), usize)> = outside.into_iter().collect();
+    outside.sort_unstable();
+    for &((a, b), j) in &outside {
+        // треугольник снаружи с ребром b->a: веер по станциям между b и a
+        let t = tris[j];
+        let k = (0..3).find(|&k| t[k] == b && t[(k + 1) % 3] == a).unwrap();
+        let o = t[(k + 2) % 3];
+        let (sb, sa) = (sv(b), sv(a));
+        let mut mids: Vec<(f64, usize)> = stations
+            .iter()
+            .filter(|&&(s, _)| (s - sb) * (s - sa) < 0.0 && (s - sb).abs() >= 1e-3 && (s - sa).abs() >= 1e-3)
+            .copied()
+            .collect();
+        if sb < sa {
+            mids.sort_by(|x, y| x.0.total_cmp(&y.0));
+        } else {
+            mids.sort_by(|x, y| y.0.total_cmp(&x.0));
+        }
+        let mut chain = vec![rep[&b]];
+        chain.extend(mids.iter().map(|m| m.1));
+        chain.push(rep[&a]);
+        dead.insert(j);
+        for w in chain.windows(2) {
+            let nt = [w[0], w[1], rep.get(&o).copied().unwrap_or(o)];
+            if cross32(ps, &nt).1 < 1e-6 {
+                return false;
+            }
+            add.push(nt);
+        }
+    }
+    let mut out: Vec<[usize; 3]> = Vec::with_capacity(tris.len() + add.len());
+    for (i, t) in tris.iter().enumerate() {
+        if !dead.contains(&i) {
+            out.push(t.map(|v| rep.get(&v).copied().unwrap_or(v)));
+        }
+    }
+    out.extend(add);
+    *tris = out;
+    true
+}
+
+/// Доводка результата boolmesh до сетки, которую примет склейка по ключу
+/// (0.001 мм, f32): рёбра с одним ключом схлопываются, треугольники нулевой
+/// площади (колпачки, иглы, плавники, плоские области на линии касания)
+/// убираются топологически, точки касания раздвигаются на 1 мкм. Без этого
+/// плоские треугольники считаются вырожденными, их рёбра — открытыми, и
+/// ремонт после булевой сшивает их в рёбра на трёх гранях (зеркало FINAL
+/// с объединением).
+fn tidy_flat(ps: &mut [[f64; 3]], tris: &mut Vec<[usize; 3]>) {
+    collapse_same_key(ps, tris);
+    for _ in 0..3 {
+        if !tris.iter().any(|t| cross32(ps, t).1 < 1e-6) {
+            break;
+        }
+        flip_caps(ps, tris);
+        collapse_needles(ps, tris);
+        zip_fins(ps, tris);
+        drop_valence3(ps, tris);
+        for _ in 0..16 {
+            if zip_flat_regions(ps, tris) == 0 {
+                break;
+            }
+        }
+    }
+    split_pinches(ps, tris);
+}
+
+/// Булева boolmesh над двумя телами (треугольники по 9 чисел). `None` —
+/// вход не годится или boolmesh отказал; тогда считает `mesh_boolean`.
+/// Пустой результат (вычли всё) — `Some(пусто)`.
+pub fn manifold_boolean(a: &[f64], b: &[f64], op: Op) -> Option<Vec<f32>> {
+    if a.is_empty() || b.is_empty() {
+        return None;
+    }
+    let ma = solid(a)?;
+    let mb = solid(b)?;
+    let ot = match op {
+        Op::Union => OpType::Add,
+        Op::Subtract => OpType::Subtract,
+        Op::Intersect => OpType::Intersect,
+    };
+    let r = compute_boolean(&ma, &mb, ot).ok()?;
+    let mut ps: Vec<[f64; 3]> = r.ps.iter().map(|p| [p.x, p.y, p.z]).collect();
+    let mut tris: Vec<[usize; 3]> = r.hs.chunks_exact(3).map(|h| [h[0].tail, h[1].tail, h[2].tail]).collect();
+    tidy_flat(&mut ps, &mut tris);
+    let mut out = Vec::with_capacity(tris.len() * 9);
+    for t in &tris {
+        for &v in t {
+            let p = ps[v];
+            out.extend_from_slice(&[p[0] as f32, p[1] as f32, p[2] as f32]);
+        }
+    }
+    Some(out)
+}
+
+/// Движок булевых на сервере: 0 — exact (`mesh_boolean`), 1 — boolmesh с
+/// запасным exact. Во вкладке движок выбирает geom.js (GEOM_BOOL_ENGINE).
+static ENGINE: AtomicU8 = AtomicU8::new(1);
+
+pub fn set_bool_engine(name: &str) -> bool {
+    match name {
+        "exact" => ENGINE.store(0, Ordering::Relaxed),
+        "boolmesh" => ENGINE.store(1, Ordering::Relaxed),
+        _ => return false,
+    }
+    true
+}
+
+pub fn bool_engine() -> &'static str {
+    if ENGINE.load(Ordering::Relaxed) == 1 { "boolmesh" } else { "exact" }
+}
+
+/// Чем посчитана последняя булева `bool_auto` (как geomLastEngine во
+/// вкладке): 1 — exact, 2 — boolmesh.
+static LAST: AtomicU8 = AtomicU8::new(1);
+
+pub fn last_bool_engine() -> &'static str {
+    if LAST.load(Ordering::Relaxed) == 2 { "boolmesh" } else { "exact" }
+}
+
+/// Булева выбранным движком (как exactBool / meshBooleanAuto / solidBoolMesh
+/// во вкладке): boolmesh, отказал — mesh_boolean. Второе — чем посчитано.
+pub fn bool_auto(a: &[f64], b: &[f64], op: Op) -> Result<(Vec<f32>, &'static str), NeedJs> {
+    LAST.store(1, Ordering::Relaxed);
+    if ENGINE.load(Ordering::Relaxed) == 1 {
+        if let Some(v) = manifold_boolean(a, b, op) {
+            LAST.store(2, Ordering::Relaxed);
+            return Ok((v, "boolmesh"));
+        }
+    }
+    mesh_boolean(a, b, op).map(|v| (v, "exact"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn cube(x0: f64, y0: f64, z0: f64, s: f64) -> Vec<f64> {
+        let v = |i: usize| [x0 + if i & 1 != 0 { s } else { 0.0 }, y0 + if i & 2 != 0 { s } else { 0.0 }, z0 + if i & 4 != 0 { s } else { 0.0 }];
+        let f = [[0, 2, 3, 1], [4, 5, 7, 6], [0, 1, 5, 4], [2, 6, 7, 3], [0, 4, 6, 2], [1, 3, 7, 5]];
+        let mut out = Vec::new();
+        for q in f {
+            for t in [[q[0], q[1], q[2]], [q[0], q[2], q[3]]] {
+                for i in t {
+                    out.extend_from_slice(&v(i));
+                }
+            }
+        }
+        out
+    }
+    fn vol(p: &[f32]) -> f64 {
+        p.chunks_exact(9)
+            .map(|t| {
+                let (a, b, c) = ([t[0] as f64, t[1] as f64, t[2] as f64], [t[3] as f64, t[4] as f64, t[5] as f64], [t[6] as f64, t[7] as f64, t[8] as f64]);
+                a[0] * (b[1] * c[2] - b[2] * c[1]) - a[1] * (b[0] * c[2] - b[2] * c[0]) + a[2] * (b[0] * c[1] - b[1] * c[0])
+            })
+            .sum::<f64>()
+            / 6.0
+    }
+
+    /// Тетраэдр A(0) B(1) C(2) D(3), нормали наружу. Ребро AB разбито
+    /// точками `mids` со стороны грани ABC; со стороны ABD (0,1,3) — плоские
+    /// треугольники `flat` на прямой AB.
+    fn tet_with_split_edge(mids: &[f64], flat: &[[usize; 3]]) -> (Vec<[f64; 3]>, Vec<[usize; 3]>) {
+        let mut ps = vec![[0.0, 0.0, 0.0], [10.0, 0.0, 0.0], [0.0, 10.0, 0.0], [0.0, 0.0, 10.0]];
+        let mut side: Vec<usize> = vec![0];
+        for &m in mids {
+            side.push(ps.len());
+            ps.push([m, 0.0, 0.0]);
+        }
+        side.push(1);
+        let mut tris: Vec<[usize; 3]> = side.windows(2).map(|w| [w[0], 2, w[1]]).collect();
+        tris.extend_from_slice(&[[0, 1, 3], [0, 3, 2], [1, 2, 3]]);
+        tris.extend_from_slice(flat);
+        (ps, tris)
+    }
+
+    fn volume_of(ps: &[[f64; 3]], tris: &[[usize; 3]]) -> f64 {
+        tris.iter()
+            .map(|t| {
+                let (a, b, c) = (ps[t[0]], ps[t[1]], ps[t[2]]);
+                (a[0] * (b[1] * c[2] - b[2] * c[1]) - a[1] * (b[0] * c[2] - b[2] * c[0]) + a[2] * (b[0] * c[1] - b[1] * c[0])) / 6.0
+            })
+            .sum()
+    }
+
+    #[test]
+    fn flat_cap_is_flipped_into_its_neighbour() {
+        // точка M на AB только со стороны ABC; Т-стык закрыт колпачком A-M-B
+        let (ps, mut tris) = tet_with_split_edge(&[4.0], &[[0, 4, 1]]);
+        assert!(closed_two_manifold(&tris.concat()), "{tris:?}");
+        let v0 = volume_of(&ps, &tris);
+        assert_eq!(flip_caps(&ps, &mut tris), 1);
+        assert!(closed_two_manifold(&tris.concat()), "{tris:?}");
+        assert!(tris.iter().all(|t| cross32(&ps, t).1 >= 1e-6));
+        assert!((volume_of(&ps, &tris) - v0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn flat_region_on_a_line_is_zipped() {
+        // две точки на AB со стороны ABC, со стороны ABD — ни одной; между
+        // ними плоская область из двух треугольников
+        let (ps, mut tris) = tet_with_split_edge(&[3.0, 7.0], &[[0, 4, 5], [0, 5, 1]]);
+        assert!(closed_two_manifold(&tris.concat()), "{tris:?}");
+        let v0 = volume_of(&ps, &tris);
+        assert_eq!(zip_flat_regions(&ps, &mut tris), 1);
+        assert!(closed_two_manifold(&tris.concat()), "{tris:?}");
+        assert!(tris.iter().all(|t| cross32(&ps, t).1 >= 1e-6));
+        assert_eq!(tris.len(), 8);
+        assert!((volume_of(&ps, &tris) - v0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn overlapping_cubes() {
+        let (a, b) = (cube(0.0, 0.0, 0.0, 10.0), cube(5.0, 5.0, 5.0, 10.0));
+        let u = manifold_boolean(&a, &b, Op::Union).unwrap();
+        let s = manifold_boolean(&a, &b, Op::Subtract).unwrap();
+        let i = manifold_boolean(&a, &b, Op::Intersect).unwrap();
+        assert!((vol(&u) - 1875.0).abs() < 1e-6, "union {}", vol(&u));
+        assert!((vol(&s) - 875.0).abs() < 1e-6, "subtract {}", vol(&s));
+        assert!((vol(&i) - 125.0).abs() < 1e-6, "intersect {}", vol(&i));
+        assert_eq!(crate::open_edge_count(&u), 0);
+    }
+
+    #[test]
+    fn inverted_triangle_is_turned_back() {
+        // куб с одним вывернутым треугольником: boolmesh без ремонта отказал бы
+        let mut a = cube(0.0, 0.0, 0.0, 10.0);
+        for c in 0..3 {
+            a.swap(3 + c, 6 + c);
+        }
+        let s = manifold_boolean(&a, &cube(5.0, 5.0, 5.0, 10.0), Op::Subtract).expect("repaired input");
+        assert!((vol(&s) - 875.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn bodies_touching_by_an_edge_go_to_exact() {
+        // два куба, касающиеся ребром: ребро у четырёх граней — не 2-многообразие
+        let mut a = cube(0.0, 0.0, 0.0, 10.0);
+        a.extend(cube(10.0, 10.0, 0.0, 10.0));
+        assert!(manifold_boolean(&a, &cube(2.0, 2.0, 2.0, 3.0), Op::Subtract).is_none());
+    }
+
+    #[test]
+    fn engine_switch() {
+        assert!(set_bool_engine("exact"));
+        let (_, e) = bool_auto(&cube(0.0, 0.0, 0.0, 10.0), &cube(5.0, 5.0, 5.0, 10.0), Op::Union).unwrap();
+        assert_eq!(e, "exact");
+        assert!(set_bool_engine("boolmesh"));
+        let (_, e) = bool_auto(&cube(0.0, 0.0, 0.0, 10.0), &cube(5.0, 5.0, 5.0, 10.0), Op::Union).unwrap();
+        assert_eq!(e, "boolmesh");
+        assert!(!set_bool_engine("nope"));
+    }
+}
+

@@ -775,6 +775,53 @@ pub fn mesh_boolean(a_in: &[f64], b_in: &[f64], op: Op) -> Result<Vec<f32>, Need
             }
         }
     }
+    // Ребро, лежащее на цепочке граничных отрезков, — тоже граница. Линия
+    // пересечения на неплоской грани идёт почти коллинеарными точками, и
+    // earcut срезает «уши» в них: хорда поверх цепочки появляется у кусков по
+    // обе стороны линии, и без этой проверки они склеивались в одну область
+    // (вырез поперёк шва полки съедал всё тело). Следующая точка цепочки —
+    // с наименьшим продвижением вдоль ребра: от порядка обхода не зависит
+    let mut c_adj: FxMap<usize, Vec<usize>> = FxMap::default();
+    for &(a, b) in constr.keys() {
+        c_adj.entry(a).or_default().push(b);
+        c_adj.entry(b).or_default().push(a);
+    }
+    let covered = |u: usize, v: usize| -> bool {
+        if !c_adj.contains_key(&u) || !c_adj.contains_key(&v) {
+            return false;
+        }
+        let pu = p[u];
+        let d = sub(p[v], pu);
+        let l2 = len_sq(d);
+        if l2 < 1e-24 {
+            return false;
+        }
+        let tol = js_min(5e-5, 1e-2 * l2.sqrt());
+        let (mut cur, mut tc) = (u, 0.0f64);
+        for _ in 0..64 {
+            let Some(nb) = c_adj.get(&cur) else { return false };
+            let mut best: Option<(f64, usize)> = None;
+            for &w in nb {
+                let t = dot(sub(p[w], pu), d) / l2;
+                if !(t > tc + 1e-12 && t <= 1.0 + 1e-9) {
+                    continue;
+                }
+                if dist_sq(p[w], add(pu, scale(d, t))) > tol * tol {
+                    continue;
+                }
+                if best.map_or(true, |(bt, bw)| t < bt || (t == bt && w < bw)) {
+                    best = Some((t, w));
+                }
+            }
+            let Some((t, w)) = best else { return false };
+            if w == v {
+                return true;
+            }
+            cur = w;
+            tc = t;
+        }
+        false
+    };
     let mut par: Vec<usize> = (0..frags.len()).collect();
     fn root(par: &mut [usize], mut i: usize) -> usize {
         while par[i] != i {
@@ -782,6 +829,19 @@ pub fn mesh_boolean(a_in: &[f64], b_in: &[f64], op: Op) -> Result<Vec<f32>, Need
             i = par[i];
         }
         i
+    }
+    // сколько кусков одного тела у ребра: хорда над цепочкой — граница, только
+    // если у неё три куска и больше (куски с обеих сторон линии и «ухо» между
+    // ними). Два куска — обычное ребро: «ухо» нулевой площади с одной стороны
+    // (четыре конуса из одной точки) остаётся в своей области
+    let mut e_count: FxMap<(u8, (usize, usize)), usize> = FxMap::default();
+    for (i, fr) in frags.iter().enumerate() {
+        if on_state[i] != 0 {
+            continue;
+        }
+        for e in 0..3 {
+            *e_count.entry((fr.side, ekey(fr.ids[e], fr.ids[(e + 1) % 3]))).or_insert(0) += 1;
+        }
     }
     let mut by_edge: FxMap<(u8, (usize, usize)), usize> = FxMap::default();
     for (i, fr) in frags.iter().enumerate() {
@@ -791,6 +851,9 @@ pub fn mesh_boolean(a_in: &[f64], b_in: &[f64], op: Op) -> Result<Vec<f32>, Need
         for e in 0..3 {
             let ek = ekey(fr.ids[e], fr.ids[(e + 1) % 3]);
             if constr.contains_key(&ek) {
+                continue;
+            }
+            if e_count.get(&(fr.side, ek)).copied().unwrap_or(0) >= 3 && covered(ek.0, ek.1) {
                 continue;
             }
             match by_edge.get(&(fr.side, ek)) {

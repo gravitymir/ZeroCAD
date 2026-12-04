@@ -454,9 +454,11 @@ pub fn plane_cut(pos: &[f32], p: V3, n: V3) -> Option<Vec<f32>> {
 }
 
 /// slicePlaneArray: planeCut, а если сечение сложное — вычесть коробку
-pub fn slice_plane_array(pos: &[f32], p: V3, n: V3) -> Result<Vec<f32>, String> {
-    if let Some(out) = plane_cut(pos, p, n) {
-        return Ok(out);
+pub fn slice_plane_array(pos: &[f32], p: V3, n: V3, box_only: bool) -> Result<Vec<f32>, String> {
+    if !box_only {
+        if let Some(out) = plane_cut(pos, p, n) {
+            return Ok(out);
+        }
     }
     let mut bx = Bx::empty();
     for v in pos.chunks_exact(3) {
@@ -488,5 +490,8 @@ pub fn slice_plane_array(pos: &[f32], p: V3, n: V3) -> Result<Vec<f32>, String> 
     }
     let body: Vec<f64> = pos.iter().map(|&x| x as f64).collect();
     let tool: Vec<f64> = tris.iter().flat_map(|t| t.iter().flat_map(|v| v.iter().copied())).collect();
-    zc_core::mesh_boolean(&body, &tool, zc_core::Op::Subtract).map_err(|_| "could not triangulate an intersected triangle".to_string())
+    // запасной путь среза (box_only) — точной булевой: у boolmesh на плоскости,
+    // совпавшей с гранью, остаются плоские иглы во всю грань
+    let r = if box_only { zc_core::mesh_boolean(&body, &tool, zc_core::Op::Subtract) } else { zc_core::bool_auto(&body, &tool, zc_core::Op::Subtract).map(|r| r.0) };
+    r.map_err(|_| "could not triangulate an intersected triangle".to_string())
 }

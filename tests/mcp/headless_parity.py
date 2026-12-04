@@ -106,6 +106,28 @@ def open_3mf(path):
 open_3mf('exports/parity_open_box.3mf')
 
 
+def sliver_3mf(path):
+    """куб 40 мм с «крышкой» на ребре верх/перед: её вершина на 0.0003 мм от
+    ребра и после округления до 0.001 ложится на него (почти плоские
+    треугольники из Blender) — импорт должен залечить Т-стык"""
+    import zipfile
+    v = [(0, 0, 0), (40, 0, 0), (40, 40, 0), (0, 40, 0), (0, 0, 40), (40, 0, 40), (40, 40, 40), (0, 40, 40), (20, -0.0003, 40.0003)]
+    t = [(0, 2, 1), (0, 3, 2), (4, 8, 6), (8, 5, 6), (4, 6, 7), (4, 5, 8), (0, 1, 5), (0, 5, 4), (1, 2, 6), (1, 6, 5), (2, 3, 7), (2, 7, 6), (3, 0, 4), (3, 4, 7)]
+    xml = ['<?xml version="1.0" encoding="UTF-8"?>',
+           '<model unit="millimeter" xmlns="http://schemas.microsoft.com/3dmanufacturing/core/2015/02"><resources>',
+           '<object id="1" type="model"><mesh><vertices>']
+    xml += ['<vertex x="%s" y="%s" z="%s"/>' % p for p in v]
+    xml += ['</vertices><triangles>'] + ['<triangle v1="%d" v2="%d" v3="%d"/>' % f for f in t]
+    xml += ['</triangles></mesh></object></resources><build><item objectid="1"/></build></model>']
+    with zipfile.ZipFile(path, 'w', zipfile.ZIP_DEFLATED) as z:
+        z.writestr('[Content_Types].xml', '<?xml version="1.0" encoding="UTF-8"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="model" ContentType="application/vnd.ms-package.3dmanufacturing-3dmodel+xml"/></Types>')
+        z.writestr('_rels/.rels', '<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Target="/3D/3dmodel.model" Id="rel0" Type="http://schemas.microsoft.com/3dmanufacturing/2013/01/3dmodel"/></Relationships>')
+        z.writestr('3D/3dmodel.model', chr(10).join(xml))
+
+
+sliver_3mf('exports/parity_sliver.3mf')
+
+
 def clean_zcad(path):
     """проект без имён деталей и хотспотов: new_shape их не сбрасывает (ни
     вкладка, ни документ), и цепочка имён начинает с него, а не с остатков"""
@@ -665,6 +687,38 @@ CHAINS = [
      ('texture_surface', {"texture": "voronoi", "depth": -0.5, "resolution": 1.5, "projection": "spherical", "size": 6, "seed": 2}),
      ('get_state', {}),
      ('get_history', {})],
+    # импорт сетки, у которой округление до 0.001 сплющило крышку на ребре:
+    # Т-стык залечен, тело замкнуто; потом вырез поперёк того ребра
+    [('import_3mf', {'path': 'parity_sliver.3mf'}),
+     ('get_state', {}),
+     ('add_frustum', {'from': [20, -5, 40], 'to': [20, 5, 40], 'r1': 6, 'r2': 6, 'segments': 24, 'operation': 'cut'}),
+     ('get_state', {}),
+     ('get_history', {})],
+    # стенки сквозного выреза и кармана над воздухом шире на 0.01 мм
+    # (patchAirWiden): цилиндр с конусом сбоку — вырез всего верха; куб —
+    # карман целой грани
+    [('new_shape', {'shape': 'cylinder', 'size': 40}),
+     ('add_frustum', {'from': [35.6272, 24.8517, 2.9498], 'to': [42.4448, 27.1657, 2.9498], 'r1': 4.1, 'r2': 1.1, 'segments': 24, 'operation': 'add'}),
+     ('cut_through', {'point': [30.0158, 21.1823, 40], 'normal': [0, 0, 1]}),
+     ('get_state', {}),
+     ('new_shape', {'shape': 'cube', 'size': 40}),
+     ('extrude_face', {'point': [22.6, 0, 22.58], 'normal': [0, -1, 0], 'distance': -3.89}),
+     ('get_state', {})],
+    # этап 4, фаза 1: круглые грани записями — get_state (round_faces) и
+    # покраска всей круглой грани (бок цилиндра, стенка отверстия с зенковкой)
+    [('new_shape', {'shape': 'cube', 'size': 40}),
+     ('add_hole', {'point': [10, 10, 40], 'normal': [0, 0, 1], 'diameter': 5, 'depth': 8}),
+     ('add_hole', {'point': [30, 10, 40], 'normal': [0, 0, 1], 'type': 'countersink', 'diameter': 3.4, 'head_diameter': 6, 'through': True}),
+     ('add_hole', {'point': [30, 30, 40], 'normal': [0, 0, 1], 'type': 'counterbore', 'diameter': 4.5, 'head_diameter': 8, 'head_depth': 4, 'depth': 12, 'tip': True}),
+     ('add_frustum', {'from': [10, 30, 40], 'to': [10, 30, 50], 'r1': 6, 'r2': 3, 'operation': 'join'}),
+     ('add_revolve', {'base': [20, 20, 0], 'axis': [0, 1, 0], 'profile': [[0, -5], [3, -5], [3, 2], [1.5, 6], [0, 6]], 'segments': 32, 'operation': 'cut'}),
+     ('get_state', {}),
+     ('paint_face', {'point': [28.4637, 9.317, 12.9], 'normal': [0.8906, 0.4547, 0], 'filament': 2}),
+     ('new_shape', {'shape': 'cylinder', 'size': 30}),
+     ('paint_face', {'point': [30, 15, 20], 'normal': [1, 0, 0], 'filament': 3}),
+     ('get_state', {}),
+     ('new_shape', {'shape': 'sphere', 'size': 30}),
+     ('get_state', {})],
 ]
 
 fails = 0

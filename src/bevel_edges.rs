@@ -764,7 +764,7 @@ pub fn flush_caps(edges: &[Ed], size: f64, mesh: &[f32]) -> Option<Vec<f32>> {
 /// Ответ: (сетка, broken, номер порядка); Err — точная булева отказала
 /// (во вкладке тогда считает BSP на странице)
 pub fn round_core(base: &[f32], tools: &[(Vec<Tri>, bool)], ctools: &[(Vec<Tri>, bool)], orders: &[Vec<usize>],
-                  prot: &zc_core::Protect) -> Result<(Vec<f32>, String, usize), ()> {
+                  prot: &zc_core::Protect, lock: &zc_core::Lock) -> Result<(Vec<f32>, String, usize), ()> {
     let h0 = crate::face::mesh_health(base);
     let big = |t: &Tri| length(cross(sub(t[1], t[0]), sub(t[2], t[0]))) > 1e-6;
     let mut broken = String::new();
@@ -783,7 +783,7 @@ pub fn round_core(base: &[f32], tools: &[(Vec<Tri>, bool)], ctools: &[(Vec<Tri>,
                 arr.extend_from_slice(&[q(v[0]), q(v[1]), q(v[2])]);
             }
         }
-        let m = zc_core::bevel_finish(&arr, prot);
+        let m = zc_core::bevel_finish(&arr, prot, lock);
         let h1 = crate::face::mesh_health(&m);
         broken = if h1.0 > h0.0 || h1.1 > h0.1 {
             let mut w = Vec::new();

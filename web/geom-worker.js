@@ -31,7 +31,7 @@ let geomQueue = Promise.resolve();
 onmessage = e => { geomQueue = geomQueue.then(() => geomTask(e.data)); };
 async function geomTask(m){
   try{
-    GEOM_BOOL_ENGINE = m.engine === 'manifold' ? 'manifold' : 'exact';
+    GEOM_BOOL_ENGINE = m.engine === 'manifold' || m.engine === 'boolmesh' ? m.engine : 'exact';
     if(GEOM_BOOL_ENGINE === 'manifold'){
       try{ await manifoldLoad(); }catch(err){ console.warn('Manifold did not load:', err && err.message || err); }
     }

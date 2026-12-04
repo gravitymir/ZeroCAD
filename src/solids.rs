@@ -321,6 +321,24 @@ pub fn ear_clip(l: &[V3]) -> Vec<Tri> {
 }
 
 /// revolveLoopTris(loop, A, dir, angleDeg, seg)
+/// revolveLoopSurfs: ось (как у revolve_loop_tris) и профиль [радиус, высота от a]
+/// по замкнутому контуру — для записи круглых граней; None — контур на оси
+pub fn revolve_loop_rh(l: &[V3], a: V3, dir: V3, angle_deg: f64) -> Option<(V3, Vec<[f64; 2]>)> {
+    let d = normalize(if angle_deg < 0.0 { scale(dir, -1.0) } else { dir });
+    let hr: Vec<(f64, V3)> = l
+        .iter()
+        .map(|p| {
+            let w = sub(*p, a);
+            let h = dot(w, d);
+            (h, adds(w, d, -h))
+        })
+        .collect();
+    let e1 = hr.iter().find(|x| length(x.1) > 0.01).map(|x| normalize(x.1))?;
+    let mut prof: Vec<[f64; 2]> = hr.iter().map(|(h, w)| [dot(*w, e1).max(0.0), *h]).collect();
+    prof.push(prof[0]);
+    Some((d, prof))
+}
+
 pub fn revolve_loop_tris(l: &[V3], a: V3, dir: V3, angle_deg: f64, seg: usize) -> Result<Vec<Tri>, String> {
     let d = normalize(if angle_deg < 0.0 { scale(dir, -1.0) } else { dir });
     let angle_deg = angle_deg.abs();
@@ -676,12 +694,18 @@ fn hole_profile_rh(o: &Hole, e: f64) -> Result<Vec<[f64; 2]>, String> {
 /// holeCutTris(P, n, o)
 pub fn hole_cut_tris(p: V3, n: V3, o: &Hole, auto_segs: impl Fn(f64) -> usize) -> Result<Vec<Tri>, String> {
     let d = normalize(n);
-    let e = 0.1 + if o.through { 0.4 } else { 0.0 };
-    let rh = hole_profile_rh(o, e)?;
+    let (rh, seg) = hole_profile_seg(o, auto_segs)?;
     let u = perp(d);
     let l: Vec<V3> = rh.iter().map(|&[r, h]| adds(adds(p, u, r), d, h)).collect();
-    let seg = if o.segments > 0 { o.segments } else { auto_segs((o.d / 2.0).max(if o.kind == "simple" { 0.0 } else { o.head / 2.0 })) };
     revolve_loop_tris(&l, p, d, 360.0, seg)
+}
+
+/// holeProfileSeg(o): профиль (радиус, высота вдоль нормали) и число сегментов
+pub fn hole_profile_seg(o: &Hole, auto_segs: impl Fn(f64) -> usize) -> Result<(Vec<[f64; 2]>, usize), String> {
+    let e = 0.1 + if o.through { 0.4 } else { 0.0 };
+    let rh = hole_profile_rh(o, e)?;
+    let seg = if o.segments > 0 { o.segments } else { auto_segs((o.d / 2.0).max(if o.kind == "simple" { 0.0 } else { o.head / 2.0 })) };
+    Ok((rh, seg))
 }
 
 /// holeThroughDepth(P, n): до выхода из габарита тела и запас
