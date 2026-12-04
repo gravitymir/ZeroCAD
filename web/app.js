@@ -12373,6 +12373,9 @@ async function rebuild(){
   textSketches = [];
   hardEdges = [];
   paints = []; curvedSurfs = []; // новая модель — покраска старой не переносится
+  // имена деталей и горячие точки — точки на прежней сетке, на новой они
+  // указывают в пустоту (бит в бит с clear_parts в doc.rs)
+  partNames = []; hotspots = []; partsUI(); markHotspotsInScene();
   // круглая грань цилиндра и шар — записями, как у отверстий
   if(!(engine === 'csg' && shape === 'wheel' && HAS_SERVER)){
     const r = clampN(p.dia, 2, 400) / 2;
@@ -12784,7 +12787,12 @@ function importMeshArray(raw, name){
     alert('Cannot import: no valid triangles in ' + (name || 'the file'));
     return;
   }
-  pushUndo(); // Ctrl+Z вернёт прежнюю модель
+  // Импорт — новый документ (история, направляющие, краска и замеры ниже
+  // обнуляются), поэтому стек отмены чистим, как в Open project. Было
+  // pushUndo: Ctrl+Z возвращал старую модель под новым именем проекта, а
+  // MCP import_3mf отвечал undo_steps 0 или 1 — смотря чей 3MF (бит в бит
+  // с import_mesh в doc.rs)
+  undoStack = []; redoStack = [];
   closeExtrude(); cancelText(); closePopup(); deselect(); clearEdgeSel(); hideChordHint(); tipHide();
   
   if(lineMode) setLineMode(false);
@@ -12797,6 +12805,7 @@ function importMeshArray(raw, name){
   for(let i=0;i<raw.length;i++) arr[i] = q(raw[i]);
   setMeshFromArray(arr);
   restoreGuides([]); clearAnchors(); curveSeq = 0; hardEdges = []; paints = []; curvedSurfs = [];
+  partNames = []; hotspots = []; partsUI(); markHotspotsInScene();   // как clear_parts в doc.rs
   cleanupMesh();
   tidySlivers();   // в чужих сетках щепки обычное дело
   healImportCracks();
@@ -13062,7 +13071,8 @@ function projectMatchesMesh(project, tris){
 async function import3MF(buf, name){
   const r = await parse3MF(buf);
   if(projectMatchesMesh(r.project, r.tris)){
-    pushUndo(); // Ctrl+Z вернёт прежнюю модель
+    // без pushUndo: loadProjectData всё равно обнуляет стек (открытие файла —
+    // новая точка отсчёта), так что снимок был мёртвым
     loadProjectData(r.project, (name || 'model').replace(/\.3mf$/i, '.zcad'));
     projectHandle = null; setProjectDirty(true);
     return 'project';

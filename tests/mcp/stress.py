@@ -19,6 +19,8 @@
            другое. Если повтор совпал, сетка файла просто не равна своей
            истории (собрана старым движком) — это считается отдельно
            (model != its history), не сбой.
+Если не собралась сама модель (нет файла для import_3mf), модель
+пропускается с криком: прогон по сетке прошлого прогона ничего не значит.
 Отказ команды (ошибка) — не сбой: инструмент честно сказал «нельзя».
 Каждый сбой печатается с моделью, зерном и всей цепочкой — повторить:
 --models <модель> --first <прогон> --runs 1 (зерно 100016 — --first 16). Итог — exports/stress_report.json (сбои и отказы с текстом ошибки).
@@ -46,13 +48,17 @@ def call(tool, args):
     return {'error': t} if r.get('isError') else json.loads(t)
 
 
+# Настоящие модели лежат в git: tests/fixtures. Было exports/bench_*.3mf и
+# ~/Downloads для final — папка exports в .gitignore, Downloads вообще не
+# репозиторий, так что на второй машине три модели из шести не грузились.
+FIX = 'tests/fixtures/'
 MODELS = {
     'cube': [('new_shape', {'shape': 'cube', 'size': 40})],
     'cylinder': [('new_shape', {'shape': 'cylinder', 'size': 40})],
     'gear': [('new_shape', {'shape': 'gear'})],
-    'shelf': [('import_3mf', {'path': 'bench_shelf.3mf'})],
-    'plate': [('import_3mf', {'path': 'bench_plate.3mf'})],
-    'final': [('import_3mf', {'path': os.path.expanduser('~/Downloads/shelf_crookstown_FINAL.3mf')})],
+    'shelf': [('import_3mf', {'path': FIX + 'bench_shelf.3mf'})],
+    'plate': [('import_3mf', {'path': FIX + 'bench_plate.3mf'})],
+    'final': [('import_3mf', {'path': FIX + 'bench_final.3mf'})],
 }
 
 
@@ -222,12 +228,33 @@ def edit_args(rng):
 
 
 fails, refusals, stats = [], [], {'ops': 0, 'refused': 0, 'ok': 0, 'wedges': 0, 'undo_checks': 0, 'edit_checks': 0, 'replay_drift': 0}
+setup_fails = []
+
+
+def setup(m):
+    """Собрать модель. Ошибку возвращаем: прогон по чужой сетке не считается.
+
+    Было: результат команд MODELS[m] не проверялся. На машине без
+    exports/bench_plate.3mf (папка exports в .gitignore, файлов в git нет)
+    import_3mf молча отказывал, и 20 прогонов plate ехали по сетке,
+    оставшейся от прошлого прогона: сбои копились каскадом (open 0 -> 3 ->
+    6 -> 129 -> 470), а к самой модели отношения не имели."""
+    for t, a in MODELS[m]:
+        r = call(t, a)
+        if 'error' in r:
+            return '%s %s: %s' % (t, json.dumps(a), r['error'])
+    return None
+
+
 for m in A.models.split(','):
     for run in range(A.first, A.first + A.runs):
         seed = A.seed * 100000 + run
         rng = random.Random(seed)
-        for t, a in MODELS[m]:
-            call(t, a)
+        bad = setup(m)
+        if bad:
+            print('!! %s: model setup failed, model skipped -- %s' % (m, bad), flush=True)
+            setup_fails.append({'model': m, 'error': bad})
+            break
         chain, prints = [], []   # prints — отпечаток до каждой удачной операции
         for step in range(A.steps):
             T = mesh_now()
@@ -305,7 +332,9 @@ for m in A.models.split(','):
             stats['ok'] += 1
     print('# %s done: %s, fails so far %d' % (m, json.dumps(stats), len(fails)), flush=True)
 
-json.dump({'stats': stats, 'fails': fails, 'refusals': refusals}, open(os.path.join(ROOT, 'exports', 'stress_report.json'), 'w'), indent=1)
+json.dump({'stats': stats, 'fails': fails, 'refusals': refusals, 'setup_fails': setup_fails}, open(os.path.join(ROOT, 'exports', 'stress_report.json'), 'w'), indent=1)
+for sf in setup_fails:
+    print('!! model %s was NOT tested: %s' % (sf['model'], sf['error']), flush=True)
 print('ops %d, ok %d, refused %d, thin wedges %d, undo checks %d, edit checks %d (model != its history %d), fails %d (BROKEN %d)' % (
       stats['ops'], stats['ok'], stats['refused'], stats['wedges'], stats['undo_checks'], stats['edit_checks'], stats['replay_drift'], len(fails),
       sum(1 for f in fails if any(w.startswith('BROKEN') for w in f['what']))))

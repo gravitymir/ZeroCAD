@@ -608,6 +608,7 @@ fn new_shape(d: &mut Doc, a: &Json) -> Result<Json, String> {
     d.hard = arr();
     d.paints = arr();
     d.set("surfs", arr());
+    clear_parts(d);
     // круглая грань цилиндра и шар — записями, как у отверстий
     if kind == "cylinder" {
         let r = size / 2.0;
@@ -642,6 +643,18 @@ fn new_shape(d: &mut Doc, a: &Json) -> Result<Json, String> {
     d.name = "untitled".into();
     d.hist.clear();
     Ok(Json::obj(summary(d)))
+}
+
+/// Имена деталей и горячие точки — координаты на прежней сетке: после новой
+/// формы или импорта они указывают в пустоту. load_project их заменяет
+/// проектными, а new_shape и import_mesh не трогали вовсе — имена переживали
+/// любую смену модели. Из-за этого MCP-прогон сразу после стресса падал:
+/// `draw_curve_and_name_a_part` видел ['wheel-fl', 'hood', 'body-main'] и
+/// `hotspot-engine` от прошлых тестов, а `export_glb_for_three_js` ждал
+/// ['body-main'] и получал ['hood']
+fn clear_parts(d: &mut Doc) {
+    d.set("parts", arr());
+    d.set("hotspots", arr());
 }
 
 fn no_pattern(_a: &Json) -> Result<(), String> {
@@ -4910,8 +4923,14 @@ fn import_mesh(d: &mut Doc, raw: &[f32], name: &str) -> Result<(), String> {
     if raw.is_empty() || raw.len() % 9 != 0 || raw.iter().any(|v| !v.is_finite()) {
         return Err(format!("no valid triangles in {name}"));
     }
-    let snap = d.snap();
-    d.push_undo(snap);
+    // Импорт — новый документ, как open_project и new_shape: стек отмены
+    // чистим. Было push_undo: один и тот же import_3mf отвечал undo_steps 0,
+    // если свой проект внутри 3MF подошёл (load_project чистит стек), и 1,
+    // если подошла только сетка. А отмена после импорта возвращала модель
+    // прошлого файла при пустой истории — в стрессе прогоны становились
+    // зависимыми: `undo` первым же шагом после import_3mf отдавал сетку
+    // предыдущего прогона и считался сбоем (загибы 0 -> 1, 0 -> 13, 0 -> 1844)
+    d.undo.clear();
     // та же сетка ключей, что у правок
     d.mesh = raw.iter().map(|&x| (js_round(x as f64 * 1000.0) / 1000.0) as f32).collect();
     d.guides = arr();
@@ -4920,6 +4939,7 @@ fn import_mesh(d: &mut Doc, raw: &[f32], name: &str) -> Result<(), String> {
     d.hard = arr();
     d.paints = arr();
     d.set("surfs", arr());
+    clear_parts(d);
     cleanup(d);
     let lock = d.lock();
     if let Some(m) = zc_core::tidy_slivers(&d.mesh, 0.05, &lock) {
@@ -5263,6 +5283,38 @@ mod tests {
         import_mesh(&mut d, &raw, "sliver.stl").unwrap();
         assert_eq!(zc_core::open_edge_count(&d.mesh), 0);
         assert_eq!(zc_core::non_manifold_edge_count(&d.mesh), 0);
+    }
+
+    #[test]
+    fn a_new_shape_forgets_the_part_names() {
+        // Имена деталей переживали смену модели: MCP-прогон сразу после
+        // стресса видел ['wheel-fl', 'hood', 'body-main'] от прошлых тестов
+        let mut d = Doc::empty(0);
+        new_shape(&mut d, &Json::parse(r#"{"shape":"cube","size":40}"#).unwrap()).unwrap();
+        let r = name_part(&mut d, &Json::parse(r#"{"name":"body-main","point":[20,20,40]}"#).unwrap()).unwrap();
+        assert_eq!(r.get("parts").map(Json::dump), Some("[\"body-main\"]".into()));
+        new_shape(&mut d, &Json::parse(r#"{"shape":"sphere","size":30}"#).unwrap()).unwrap();
+        let r = name_part(&mut d, &Json::parse(r#"{"name":"hood","point":[15,15,30]}"#).unwrap()).unwrap();
+        assert_eq!(r.get("parts").map(Json::dump), Some("[\"hood\"]".into()));
+        import_mesh(&mut d, &sliver_cube(), "sliver.stl").unwrap();
+        assert_eq!(d.get("parts").map(Json::dump), Some("[]".into()));
+        assert_eq!(d.get("hotspots").map(Json::dump), Some("[]".into()));
+    }
+
+    #[test]
+    fn importing_a_mesh_clears_the_undo_stack() {
+        // Импорт — новый документ: отмена не должна возвращать прежний файл.
+        // Было: import_mesh делал push_undo, и undo первым шагом после
+        // import_3mf отдавал модель прошлого прогона при пустой истории
+        let mut d = Doc::empty(0);
+        new_shape(&mut d, &Json::parse(r#"{"shape":"cube","size":40}"#).unwrap()).unwrap();
+        add_hole(&mut d, &Json::parse(r#"{"point":[20,20,40],"diameter":10,"depth":12}"#).unwrap()).unwrap();
+        assert_eq!(d.undo.len(), 1);
+        let before = d.mesh.len();
+        import_mesh(&mut d, &sliver_cube(), "sliver.stl").unwrap();
+        assert!(d.undo.is_empty(), "стек отмены не очищен: {}", d.undo.len());
+        assert!(d.hist.is_empty(), "история не очищена: {}", d.hist.len());
+        assert_ne!(d.mesh.len(), before);
     }
 
     #[test]

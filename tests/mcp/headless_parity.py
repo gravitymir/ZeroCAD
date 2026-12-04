@@ -548,7 +548,8 @@ CHAINS = [
      ('get_state', {}), ('get_history', {})],
     # открытие файлов: свой проект с историей, замерами и краской — обратно
     # через open_project и import_3mf (правка шага после открытия, отмены нет),
-    # чужой 3MF — только сетка (отмена вернёт прежнюю), ошибки путей
+    # чужой 3MF — только сетка (отмены после импорта нет: новый документ),
+    # ошибки путей
     [('new_shape', {'shape': 'cube', 'size': 40}),
      ('add_hole', {'point': [20, 20, 40], 'diameter': 10, 'depth': 12}),
      ('draw_line', {'from': [0, 0, 20], 'to': [0, 40, 20]}),
@@ -568,7 +569,7 @@ CHAINS = [
      ('import_3mf', {'path': 'parity_foreign.3mf'}),
      ('get_history', {}), ('get_measurements', {}),
      ('add_hole', {'point': [21.2345, 21.6667, 11.667], 'diameter': 4, 'depth': 3}),
-     ('undo', {}), ('undo', {}),
+     ('undo', {}), ('undo', {}),                                                                 # вторая — ошибка: импорт обнулил стек
      ('get_state', {}),
      ('open_project', {'path': 'no_such_file.zcad'}),                                            # ошибка
      ('open_project', {'path': 'parity_open.3mf'}),                                              # ошибка
@@ -631,6 +632,8 @@ CHAINS = [
      ('save_file', {'format': 'step', 'name': 'parity_car'}),
      ('save_file', {'format': '.STEP'}),
      ('save_file', {'format': 'dxf'}),                                                         # ошибка
+     ('new_shape', {'shape': 'sphere', 'size': 30}),   # имена деталей новую форму не переживают
+     ('name_part', {'name': 'hood', 'point': [15, 15, 30]}),     # в списке только 'hood'
      ('get_state', {}), ('get_history', {})],
     # узоры на гранях куба: соты, рельеф сот (seed), вдавленный меандр, вихри
     # с поворотом, накатка; ошибки полосы и вида
