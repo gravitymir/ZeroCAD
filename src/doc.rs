@@ -1516,6 +1516,17 @@ fn apply_body_transform(d: &mut Doc, tris: Option<Vec<usize>>, mats: &[crate::xf
         _ => plain,
     };
     d.mesh = m2;
+    // Загибы, которых до команды не было, — та же лестница лечилок, что у
+    // импорта и выдавливания. Поворот на произвольный угол округляет точки
+    // до 0.001, и щепка высотой в доли микрона выворачивается (FINAL на 30°
+    // вокруг x: щепка 0.00007 мм² в плоскости x = 108.3, 3 загиба — их
+    // снимает переворот ребра)
+    // (загибы «до» считаем, только если после они вообще есть: на теле в
+    // 110 тысяч треугольников каждый подсчёт — секунды)
+    let folds1 = zc_core::fold_kinds(&d.mesh).0;
+    if folds1 > 0 && folds1 > zc_core::fold_kinds(&pos).0 {
+        fix_folds(d);
+    }
     d.hard = new_hard;
     d.guides = new_guides;
     d.paints = new_paints;
@@ -1709,7 +1720,47 @@ fn transform_body(d: &mut Doc, a: &Json) -> Result<Json, String> {
     } else {
         return Err("give move [dx, dy, dz], scale or rotate {axis, angle}".into());
     };
-    let r = apply_body_transform(d, body, &mats, copies > 0.0)?;
+    let mut r = apply_body_transform(d, body.clone(), &mats, copies > 0.0)?;
+    // Копия легла гранью ближе 0.01 мм к грани оригинала (конус и перенос
+    // копией на FINAL: z 27.453 и 27.461): булева отдаёт тонкую воздушную
+    // щель, и ступенька с мостиком между уровнями смотрят навстречу — загиб,
+    // которого не берёт ни одна лечилка (сведённые грани — плёнка, а снять
+    // перекрытие встречных граней в одной плоскости умеет только булева).
+    // Сварка: копия сдвигается на эту щель (в обе стороны, округлено до
+    // 0.001) и объединяется заново — грани совпадают, булева сливает их сама.
+    // Берётся, только если загибов стало меньше, а дыр не прибавилось
+    if given("move") && copies == 1.0 {
+        let f1 = zc_core::fold_kinds(&d.mesh).0;
+        let before = d.undo.last().map(|s| s.mesh.clone());
+        if let (true, Some(m0)) = (f1 > 0, before) {
+            if f1 > zc_core::fold_kinds(&m0).0 {
+                if let Some(g) = zc_core::fold_gap(&d.mesh) {
+                    let dv = v3_arg(a, "move")?;
+                    let bad = |m: &[f32]| zc_core::open_edge_count(m) + zc_core::non_manifold_edge_count(m);
+                    let mut best: Option<(usize, Doc, Vec<(&'static str, Json)>)> = None;
+                    for sg in [1.0, -1.0] {
+                        let q = |k: usize| js_round((dv[k] + sg * g[k]) * 1000.0) / 1000.0;
+                        let m2 = crate::xform::translation(q(0), q(1), q(2));
+                        let mut d2 = d.clone();
+                        drop_last(&mut d2);
+                        d2.pushes -= 1;
+                        let Ok(r2) = apply_body_transform(&mut d2, body.clone(), &[m2], true) else { continue };
+                        let f2 = zc_core::fold_kinds(&d2.mesh).0;
+                        if f2 < best.as_ref().map_or(f1, |b| b.0) && bad(&d2.mesh) <= bad(&d.mesh) {
+                            best = Some((f2, d2, r2));
+                            if f2 == 0 {
+                                break; // вторую сторону не считаем — каждая булева на FINAL секунды
+                            }
+                        }
+                    }
+                    if let Some((_, d2, r2)) = best {
+                        *d = d2;
+                        r = r2;
+                    }
+                }
+            }
+        }
+    }
     Ok(bool_first(d, r))
 }
 
@@ -5757,6 +5808,38 @@ mod tests {
         assert_eq!(bad(false), 0, "центр габарита не на сетке 0.001");
         // проверка самой проверки: центр на полушаге толщину портит
         assert!(bad(true) > 0);
+    }
+
+    #[test]
+    fn a_copy_eight_microns_off_a_face_is_welded() {
+        // конус, затем перенос копией: грань копии ложится на z 27.461, в
+        // 8 мкм над ступенькой оригинала (27.453) — булева отдавала щель, и
+        // мостик между уровнями ложился на ступеньку загибом. Сварка сдвигает
+        // копию на щель и объединяет заново
+        let path = format!("{}/tests/fixtures/bench_final.3mf", env!("CARGO_MANIFEST_DIR")).replace(std::path::MAIN_SEPARATOR, "/");
+        let mut d = Doc::empty(0);
+        import_3mf(&mut d, &Json::parse(&format!(r#"{{"path":"{}"}}"#, path)).unwrap()).unwrap();
+        add_frustum(&mut d, &Json::parse(r#"{"from":[-1.6,219.7041,35.8837],"to":[5.6,219.7041,35.8837],"r1":3.4,"r2":1.2,"segments":24,"operation":"add"}"#).unwrap()).unwrap();
+        let u0 = d.undo.len();
+        transform_body(&mut d, &Json::parse(r#"{"move":[-0.08,-4.47,1.28],"copies":1}"#).unwrap()).unwrap();
+        assert_eq!(zc_core::fold_kinds(&d.mesh).0, 0);
+        assert_eq!((zc_core::open_edge_count(&d.mesh), zc_core::non_manifold_edge_count(&d.mesh)), (0, 0));
+        assert_eq!(d.undo.len(), u0 + 1, "одна правка — один шаг отмены");
+    }
+    #[test]
+    fn rotate_30_and_copy_leave_no_folds_on_final() {
+        // поворот на 30° округляет точки до 0.001: щепка 0.00007 мм² в
+        // плоскости x = 108.3 выворачивалась (3 загиба); перенос копией —
+        // 1 загиб из булевой. Оба снимает лестница fix_folds
+        let path = format!("{}/tests/fixtures/bench_final.3mf", env!("CARGO_MANIFEST_DIR")).replace('\\', "/");
+        for args in [r#"{"rotate":{"axis":[1,0,0],"angle":30}}"#, r#"{"move":[1.48,-4.74,-0.06],"copies":1}"#] {
+            let mut d = Doc::empty(0);
+            import_3mf(&mut d, &Json::parse(&format!(r#"{{"path":"{}"}}"#, path)).unwrap()).unwrap();
+            assert_eq!(zc_core::fold_kinds(&d.mesh).0, 0);
+            transform_body(&mut d, &Json::parse(args).unwrap()).unwrap();
+            assert_eq!(zc_core::fold_kinds(&d.mesh).0, 0, "{args}");
+            assert_eq!((zc_core::open_edge_count(&d.mesh), zc_core::non_manifold_edge_count(&d.mesh)), (0, 0), "{args}");
+        }
     }
     #[test]
     fn pocket_beside_a_frustum_keeps_a_flat_floor() {

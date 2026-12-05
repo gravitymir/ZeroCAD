@@ -4085,6 +4085,12 @@ function applyBodyTransform(tris, mats, keep){
   }
   const plain = finishTail(), ps = score();
   setMeshFromArray(healed && (hs[0] < ps[0] || (hs[0] === ps[0] && hs[1] < ps[1])) ? healed : plain);
+  // загибы, которых до команды не было (поворот на произвольный угол
+  // выворачивает щепку округлением), — та же лестница, что у импорта и
+  // выдавливания (бит в бит с applyBodyTransform в doc.rs)
+  // («до» — по снимку и только если после они вообще есть)
+  const folds1 = foldKinds(mesh.geometry.attributes.position.array)[0];
+  if(folds1 > 0 && folds1 > foldKinds(snap.pos)[0]) fixFolds();
   hardEdges = newHard;
   paints = newPaints; curvedSurfs = newSurfs;
   restoreGuides(newGuides);
@@ -19587,7 +19593,39 @@ const ZC_COMMANDS = {
           .multiply(new THREE.Matrix4().makeTranslation(-C.x, -C.y, -C.z));
         mats = Array.from({length: Math.max(1, copies)}, (_, k) => step(k));
       } else throw new Error('give move [dx, dy, dz], scale or rotate {axis, angle}');
-      const r = applyBodyTransform(tris, mats, copies > 0);
+      let r = applyBodyTransform(tris, mats, copies > 0);
+      // Копия легла гранью ближе 0.01 мм к грани оригинала: булева отдаёт
+      // тонкую воздушную щель — загиб, которого не берёт ни одна лечилка.
+      // Сварка: копия сдвигается на эту щель (в обе стороны, до 0.001) и
+      // объединяется заново — грани совпадают, булева сливает их сама.
+      // Берётся, только если загибов меньше, а дыр не больше (бит в бит с
+      // transform_body в doc.rs)
+      if(a.move != null && copies === 1){
+        const cur = () => mesh.geometry.attributes.position.array;
+        const f1 = foldKinds(cur())[0], s0 = undoStack[undoStack.length - 1];
+        const g = f1 > 0 && s0 && f1 > foldKinds(s0.pos)[0] ? foldGap(cur()) : null;
+        if(g){
+          const d = zcV3(a.move, 'move');
+          const bad = () => openEdgeCount() + nonManifoldEdgeCount();
+          const bad1 = bad();
+          let best = {f: f1, snap: takeSnapshot(), r, lb: lastBoolPath};
+          for(const sg of [1, -1]){
+            undo(true); undoPushes--;
+            const q = k => Math.round(([d.x, d.y, d.z][k] + sg * g[k]) * 1000) / 1000;
+            let r2;
+            try { r2 = applyBodyTransform(tris, [new THREE.Matrix4().makeTranslation(q(0), q(1), q(2))], true); }
+            catch(e){ undoStack.push(s0); continue; }
+            const f2 = foldKinds(cur())[0];
+            if(f2 < best.f && bad() <= bad1){
+              best = {f: f2, snap: takeSnapshot(), r: r2, lb: lastBoolPath};
+              if(!f2) break;   // вторую сторону не считаем
+            }
+          }
+          undoStack[undoStack.length - 1] = s0;   // тот же снимок: к нему привязана история
+          applySnapshot(best.snap);
+          r = best.r; lastBoolPath = best.lb;
+        }
+      }
       return Object.assign({boolean: lastBoolPath || 'none'}, r);
     }
   },

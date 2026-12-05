@@ -27,7 +27,7 @@
 //! выбранный движок с запасным `mesh_boolean` (manifold_bool.rs).
 
 mod afterbool;
-pub use afterbool::{bevel_finish, drop_needle_fins, flip_folds, fold_kinds, folded_edge_count, repair_fold_pairs, resolve_degenerate, solid_bool_finish, tidy_after_bool};
+pub use afterbool::{bevel_finish, drop_needle_fins, flip_folds, fold_gap, fold_kinds, folded_edge_count, repair_fold_pairs, resolve_degenerate, solid_bool_finish, tidy_after_bool};
 mod boolean;
 pub mod jsmath;
 pub mod jspow;

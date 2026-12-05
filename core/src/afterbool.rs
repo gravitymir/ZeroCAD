@@ -330,6 +330,88 @@ pub fn flip_folds(pos: &[f32]) -> Option<Vec<f32>> {
     if any { Some(cur) } else { None }
 }
 
+/// `foldGap(pos)`: вектор щели первого загиба. Две копии тела, легшие
+/// гранями ближе 0.01 мм друг к другу, булева отдаёт тонкой воздушной щелью,
+/// и ступенька с мостиком между уровнями смотрят навстречу — загиб по
+/// `fold_kinds`. Ответ — нормаль большего треугольника пары, умноженная на
+/// расстояние до самой дальней от его плоскости вершины меньшего (со знаком):
+/// на столько надо сдвинуть копию, чтобы грани совпали и булева слила их
+/// сама. Первый — по порядку треугольников и их рёбер (как во вкладке).
+/// `None` — загибов нет.
+pub fn fold_gap(pos: &[f32]) -> Option<[f64; 3]> {
+    let n_t = pos.len() / 9;
+    let mut ks = Keys::new();
+    let mut tt: Vec<[usize; 3]> = Vec::with_capacity(n_t);
+    for t in 0..n_t {
+        tt.push([ks.of(pos, t * 9), ks.of(pos, t * 9 + 3), ks.of(pos, t * 9 + 6)]);
+    }
+    let mut nn: Vec<Option<V3>> = Vec::with_capacity(n_t);
+    let mut ar: Vec<f64> = Vec::with_capacity(n_t);
+    for t in 0..n_t {
+        let o = t * 9;
+        let f = |i: usize| pos[o + i] as f64;
+        let u = [f(3) - f(0), f(4) - f(1), f(5) - f(2)];
+        let v = [f(6) - f(0), f(7) - f(1), f(8) - f(2)];
+        let n = [u[1] * v[2] - u[2] * v[1], u[2] * v[0] - u[0] * v[2], u[0] * v[1] - u[1] * v[0]];
+        let l2 = n[0] * n[0] + n[1] * n[1] + n[2] * n[2];
+        let l = l2.sqrt();
+        ar.push(l);
+        nn.push(if l2 > 1e-18 {
+            let s = 1.0 / l;
+            Some([n[0] * s, n[1] * s, n[2] * s])
+        } else {
+            None
+        });
+    }
+    let mut edges: FxMap<(usize, usize), Vec<usize>> = FxMap::default();
+    for t in 0..n_t {
+        for e in 0..3 {
+            let (a, b) = (tt[t][e], tt[t][(e + 1) % 3]);
+            if a != b {
+                edges.entry(if a < b { (a, b) } else { (b, a) }).or_default().push(t);
+            }
+        }
+    }
+    // расстояния вершин t до плоскости треугольника s со знаком; ответ —
+    // наибольшее по модулю (первое при равенстве)
+    let far = |t: usize, s: usize, ns: V3| -> f64 {
+        let (a, b) = (t * 9, s * 9);
+        let mut m = 0.0f64;
+        for j in 0..3 {
+            let d = (pos[a + j * 3] as f64 - pos[b] as f64) * ns[0]
+                + (pos[a + j * 3 + 1] as f64 - pos[b + 1] as f64) * ns[1]
+                + (pos[a + j * 3 + 2] as f64 - pos[b + 2] as f64) * ns[2];
+            if d.abs() > m.abs() {
+                m = d;
+            }
+        }
+        m
+    };
+    for t in 0..n_t {
+        for e in 0..3 {
+            let (a, b) = (tt[t][e], tt[t][(e + 1) % 3]);
+            if a == b {
+                continue;
+            }
+            let l = &edges[&if a < b { (a, b) } else { (b, a) }];
+            if l.len() != 2 || l[0] != t {
+                continue;
+            }
+            let u = l[1];
+            let (Some(na), Some(nb)) = (nn[t], nn[u]) else { continue };
+            if na[0] * nb[0] + na[1] * nb[1] + na[2] * nb[2] >= -0.98 {
+                continue;
+            }
+            let (dt, du) = (far(t, u, nb), far(u, t, na));
+            if dt.abs() >= 0.01 || du.abs() >= 0.01 {
+                continue;
+            }
+            return Some(if ar[t] >= ar[u] { [na[0] * du, na[1] * du, na[2] * du] } else { [nb[0] * dt, nb[1] * dt, nb[2] * dt] });
+        }
+    }
+    None
+}
+
 /// `foldKinds(pos)`: рёбра с треугольниками навстречу (как
 /// `foldedEdgeCount`) — на два вида. Загиб: треугольники лежат друг на
 /// друге (каждая вершина одного — ближе 0.01 мм к плоскости другого):

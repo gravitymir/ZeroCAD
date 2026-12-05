@@ -2470,6 +2470,54 @@ function fixFolds(){
     if(!ok){ setMeshFromArray(keep); return; }
   }
 }
+// foldGap: вектор щели первого загиба — две копии тела легли гранями ближе
+// 0.01 мм, и ступенька с мостиком между уровнями смотрят навстречу. Нормаль
+// большего треугольника пары, умноженная на расстояние до самой дальней от
+// его плоскости вершины меньшего (со знаком): на столько сдвинуть копию,
+// чтобы грани совпали. Первый — по порядку треугольников и рёбер.
+// null — загибов нет. Бит в бит с fold_gap (core/src/afterbool.rs)
+function foldGap(pos){
+  const nT = pos.length / 9, K = [], N = [], AR = [], edges = new Map();
+  for(let t=0;t<nT;t++){
+    const o = t*9, f = i => pos[o+i];
+    const u0 = f(3) - f(0), u1 = f(4) - f(1), u2 = f(5) - f(2);
+    const v0 = f(6) - f(0), v1 = f(7) - f(1), v2 = f(8) - f(2);
+    const n0 = u1*v2 - u2*v1, n1 = u2*v0 - u0*v2, n2 = u0*v1 - u1*v0;
+    const l2 = n0*n0 + n1*n1 + n2*n2, l = Math.sqrt(l2);
+    AR.push(l);
+    if(l2 > 1e-18){ const s = 1 / l; N.push([n0*s, n1*s, n2*s]); } else N.push(null);
+    const k = [0, 1, 2].map(j => keyOf(pos[o+j*3], pos[o+j*3+1], pos[o+j*3+2]));
+    K.push(k);
+    for(let e=0;e<3;e++){
+      const a = k[e], b = k[(e+1)%3];
+      if(a === b) continue;
+      const ek = a < b ? a+'|'+b : b+'|'+a;
+      const L = edges.get(ek); if(L) L.push(t); else edges.set(ek, [t]);
+    }
+  }
+  const far = (t, s, ns) => {
+    const A = t*9, B = s*9;
+    let m = 0;
+    for(let j=0;j<3;j++){
+      const d = (pos[A+j*3] - pos[B]) * ns[0] + (pos[A+j*3+1] - pos[B+1]) * ns[1] + (pos[A+j*3+2] - pos[B+2]) * ns[2];
+      if(Math.abs(d) > Math.abs(m)) m = d;
+    }
+    return m;
+  };
+  for(let t=0;t<nT;t++) for(let e=0;e<3;e++){
+    const a = K[t][e], b = K[t][(e+1)%3];
+    if(a === b) continue;
+    const L = edges.get(a < b ? a+'|'+b : b+'|'+a);
+    if(L.length !== 2 || L[0] !== t) continue;
+    const u = L[1], na = N[t], nb = N[u];
+    if(!na || !nb) continue;
+    if(na[0]*nb[0] + na[1]*nb[1] + na[2]*nb[2] >= -0.98) continue;
+    const dt = far(t, u, nb), du = far(u, t, na);
+    if(Math.abs(dt) >= 0.01 || Math.abs(du) >= 0.01) continue;
+    return AR[t] >= AR[u] ? [na[0]*du, na[1]*du, na[2]*du] : [nb[0]*dt, nb[1]*dt, nb[2]*dt];
+  }
+  return null;
+}
 function foldKinds(pos){
   const edges = new Map(), N = [];
   const a = new THREE.Vector3(), b = new THREE.Vector3(), c = new THREE.Vector3();
