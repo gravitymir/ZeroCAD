@@ -302,6 +302,9 @@ for m in A.models.split(','):
             # правка шага туда и обратно: модель и круглые грани возвращаются
             if back and not what:
                 stats['edit_checks'] += 1
+                # каждая перестройка — свой шаг отмены, в порядке шагов:
+                # до возврата числа модель была s1, до повторной пересборки — s2
+                prints.append(s1['print'])
                 rb = call('edit_step', back)
                 chain.append(['edit_step', back])
                 s2 = state()
@@ -323,7 +326,6 @@ for m in A.models.split(','):
                             json.dumps(s0['print'])[:160], json.dumps(s2['print'])[:160], json.dumps(s3['print'])[:160]))
                     else:
                         stats['replay_drift'] += 1
-                prints.append(s1['print'])   # каждая перестройка — свой шаг отмены
             if what:
                 f = {'model': m, 'seed': seed, 'step': step, 'what': what, 'chain': list(chain), 'time': round(dt, 1)}
                 fails.append(f)
