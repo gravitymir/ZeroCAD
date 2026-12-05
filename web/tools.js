@@ -264,7 +264,7 @@ const ZC_TOOLS = [
         },
         "depth": {
           "type": "number",
-          "description": "mm: + raised, − engraved, 0 outline"
+          "description": "mm, to 0.01 (0.84 stays 0.84): + raised, − engraved, 0 outline"
         },
         "project": {
           "type": "boolean",
@@ -295,7 +295,7 @@ const ZC_TOOLS = [
   },
   {
     "name": "export_3mf",
-    "description": "Export the model as 3MF (millimetres, accepted by PrusaSlicer, Bambu Studio, Orca, Cura). The whole ZeroCAD project (lines, points, hard edges) rides inside, so import_3mf or Open… in the editor restores it fully; slicers ignore that part. The server saves the file to its exports folder and returns the path.",
+    "description": "Export the model as 3MF (millimetres, accepted by PrusaSlicer, Bambu Studio, Orca, Cura). The whole ZeroCAD project (lines, points, hard edges) rides inside, so import_3mf or Open… in the editor restores it fully; slicers ignore that part. Separate parts (objects in get_state) are written as their own objects with their filament, so the slicer sees each part. The server saves the file to its exports folder and returns the path.",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -320,7 +320,7 @@ const ZC_TOOLS = [
   },
   {
     "name": "import_3mf",
-    "description": "Open a 3MF file, replacing the current model (undo brings it back). A 3MF written by ZeroCAD opens as the full project; one from another program (or edited there) opens as its mesh, converted to mm from its unit, with component transforms applied. Answer says opened: project or mesh.",
+    "description": "Open a 3MF file, replacing the current model (undo brings it back). A 3MF written by ZeroCAD opens as the full project; one from another program (or edited there) opens as its mesh, converted to mm from its unit, with component transforms applied. Objects that touch each other (share vertices, like letters inlaid in a pocket of a wall) are not welded: in each touching group the largest object becomes the main body and the others separate parts — listed as objects [{name, triangles, volume_mm3, filament}], painted whole with paint_face body: true, exported as their own objects; mesh edits (extrude, booleans…) work on the main body only, lay_flat turns the parts too. Answer says opened: project or mesh.",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -433,7 +433,7 @@ const ZC_TOOLS = [
   },
   {
     "name": "export_stl",
-    "description": "Export the model as a binary STL (millimetres) for 3D printing. The server saves it to its exports folder and returns the file path; the answer says whether the mesh is printable (closed, no edges shared by 3+ triangles).",
+    "description": "Export the model as a binary STL (millimetres) for 3D printing, with separate parts included. The server saves it to its exports folder and returns the file path; the answer says whether the mesh is printable (closed, no edges shared by 3+ triangles).",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -796,12 +796,13 @@ const ZC_TOOLS = [
   },
   {
     "name": "paint_face",
-    "description": "Paint faces with a filament for multi-colour printing — the same as Shift+1…8 on selected faces in the editor. The whole face region under the point is painted (what a click selects: up to edges and drawn lines); a point on a fillet made by bevel_edges / Ctrl+B paints the whole rounded surface — all its strips, ball corners and the coves joining them. filament 1 is the main one (clears the paint), 2–8 are the other filaments (AMS slots on a Bambu printer). The paint follows the face if it is extruded along its normal. export_3mf writes it per triangle as paint_color (Bambu Studio, OrcaSlicer) and slic3rpe:mmu_segmentation (PrusaSlicer).",
+    "description": "Paint faces with a filament for multi-colour printing — the same as Shift+1…8 on selected faces in the editor. The whole face region under the point is painted (what a click selects: up to edges and drawn lines); a point on a fillet made by bevel_edges / Ctrl+B paints the whole rounded surface — all its strips, ball corners and the coves joining them. filament 1 is the main one (clears the paint), 2–8 are the other filaments (AMS slots on a Bambu printer). The paint follows the face if it is extruded along its normal. body: true paints whole bodies instead of faces (a part with all its posts in one call); a point on a separate part from import_3mf (objects in get_state) sets that part's filament and needs body: true. export_3mf writes it per triangle as paint_color (Bambu Studio, OrcaSlicer) and slic3rpe:mmu_segmentation (PrusaSlicer).",
     "inputSchema": {"type": "object", "properties": {
       "point": {"type": "array", "items": {"type": "number"}, "minItems": 3, "maxItems": 3, "description": "a point on the face, mm"},
       "normal": {"type": "array", "items": {"type": "number"}, "minItems": 3, "maxItems": 3, "description": "optional face normal to choose between faces meeting at the point"},
       "faces": {"type": "array", "items": {"type": "object"}, "description": "several faces at once: [{point, normal}] instead of point/normal"},
-      "filament": {"type": "integer", "description": "1–8; 1 clears the paint"}
+      "filament": {"type": "integer", "description": "1–8; 1 clears the paint"},
+      "body": {"type": "boolean", "description": "paint the whole body under each point at once — the connected part of the mesh (triangles sharing vertices, as transform_body picks it), like Ctrl+Shift+1…8 in the editor; the paint stays on the body when its faces are later cut or extruded"}
     }, "required": ["filament"]}
   },
   {

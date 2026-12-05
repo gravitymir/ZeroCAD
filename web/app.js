@@ -711,7 +711,16 @@ function markShallowCorners(eMap, pos, ctx){
 // Грань сдвинули (E) — находится вдоль своей нормали. В 3MF уходит атрибутом
 // paint_color (Bambu Studio, OrcaSlicer) и slic3rpe:mmu_segmentation (Prusa)
 const FILAMENTS = ['#f2f2ee', '#e53935', '#1e88e5', '#43a047', '#fdd835', '#3a3a3a', '#fb8c00', '#8e24aa'];
-let paints = [];      // [{p:[x,y,z], n:[x,y,z], f: 2…8}]
+let paints = [];      // [{p:[x,y,z], n:[x,y,z], f: 2…8, b?: true — всё тело}]
+// Отдельные детали (objects в doc.rs): объекты 3MF, которые касаются других
+// (общие вершины — буквы-вкладка в кармане стенки). В одной сетке они
+// сварились бы с телом: покраска растекалась бы на стенку, стык давал бы
+// загибы. Деталь — своя сетка и свой филамент [{name, pos: Float32Array, f}]:
+// видна, красится целиком (Ctrl+Shift+цифра под курсором, paint_face body),
+// уходит в 3MF своим объектом и в STL вместе со всем. Правки сетки — только
+// главного тела; положить на стол (K) поворачивает и детали
+let sideObjects = [];
+let sideGroup = null;
 let paintObj = null;
 // Гладкие поверхности скруглений: Ctrl+B знает их точно — цилиндр у ребра
 // (ось, радиус, отрезок вдоль оси) и шар в углу (центр, радиус). Сетка их
@@ -894,6 +903,19 @@ function curvedRegionAt(t){
 // область покраски: всё скругление целиком или плоская область грани
 function paintRegionAt(t){
   return curvedRegionAt(t) || facePatchAt(t).tris;
+}
+// краска тела: вся связная часть сетки под t (общие вершины, как у
+// transform_body); bc — {comp} на всю покраску, bodyComponents один раз.
+// Бит в бит с body_region (src/paint.rs)
+function paintBodyRegion(bc, t){
+  if(!bc.comp) bc.comp = bodyComponents(mesh.geometry.attributes.position.array);
+  return bodyTrisOf(bc.comp, t);
+}
+// копия краски: тело помечено b: true, у грани ключа нет
+function paintCopy(pt, p, n){
+  const o = {p: p || pt.p.slice(), n: n || pt.n.slice(), f: pt.f};
+  if(pt.b === true) o.b = true;
+  return o;
 }
 // запись круглой поверхности в curvedSurfs (без дублей — повтор истории
 // строит те же тела). Бит в бит с remember_surf (src/doc.rs)
@@ -1111,9 +1133,9 @@ function paintResolve(){
     }
     else { const r = paintRemap(c, pos); if(r){ map = r; hash = r.hash; r.boxes.push(...gb); } }
   }
-  const regions = new Map();
+  const regions = new Map(), bc = {};
   for(const pt of paints){
-    const key = pt.p.join(',') + '|' + pt.n.join(',');
+    const key = pt.p.join(',') + '|' + pt.n.join(',') + (pt.b === true ? '|b' : '');
     let t = -1, tris = null, box = null;
     const e = map && c.regions.get(key);
     if(e){
@@ -1135,7 +1157,7 @@ function paintResolve(){
     if(!tris){
       t = paintFaceAt(pt);
       if(t >= 0){
-        tris = Int32Array.from(paintRegionAt(t));
+        tris = Int32Array.from(pt.b === true ? paintBodyRegion(bc, t) : paintRegionAt(t));
         // краску нашли лучом (грань сдвинули) — её место не у старой точки:
         // такую не переносим
         const P = pt.p, o = t*9;
@@ -1187,28 +1209,40 @@ function paintRender(){
     roughness: 0.85, metalness: 0}));
   scene.add(paintObj);
 }
-// покрасить грани [{point, normal}] филаментом f (1 — снять покраску)
-function paintFaces(faces, f){
+// покрасить грани [{point, normal}] филаментом f (1 — снять покраску);
+// body — каждое тело под точкой целиком
+function paintFaces(faces, f, body){
   if(!(f >= 1 && f <= 8)) throw new Error('filament must be 1…8');
   const res = [];
   // сетка в цикле не меняется: треугольник каждой краски ищется один раз
   // (иначе 262 грани plate — 34 тысячи поисков по всей сетке)
   const at = new Map();
   const faceOf = pt => { if(!at.has(pt)) at.set(pt, paintFaceAt(pt)); return at.get(pt); };
+  const bc = {};
   for(const fc of faces){
     const t = zcFaceAt(new THREE.Vector3(fc.point[0], fc.point[1], fc.point[2]),
                        new THREE.Vector3(fc.normal[0], fc.normal[1], fc.normal[2]).normalize());
     if(t < 0){ res.push({lost: true}); continue; }
-    const set = new Set(paintRegionAt(t));
-    paints = paints.filter(pt => { const u = faceOf(pt); return !(u >= 0 && set.has(u)); });
-    if(f > 1) paints.push({p: fc.point.slice(), n: fc.normal.slice(), f});
+    const set = new Set(body ? paintBodyRegion(bc, t) : paintRegionAt(t));
+    // грань краску тела не снимает — она ляжет сверху; тело снимает всё на нём
+    paints = paints.filter(pt => { if(pt.b === true && !body) return true; const u = faceOf(pt); return !(u >= 0 && set.has(u)); });
+    // филамент 1 на грани покрашенного тела — вернуть грани основной
+    const underBody = f === 1 && !body && paints.some(pt => {
+      if(pt.b !== true) return false;
+      const u = faceOf(pt);
+      if(u < 0) return false;
+      if(!bc.comp) bc.comp = bodyComponents(mesh.geometry.attributes.position.array);
+      return bc.comp[u] === bc.comp[t];
+    });
+    if(f > 1 || underBody) paints.push(body ? {p: fc.point.slice(), n: fc.normal.slice(), f, b: true} : {p: fc.point.slice(), n: fc.normal.slice(), f});
     res.push({filament: f, triangles: set.size});
   }
   paintRender();
   return res;
 }
-// выбранные мышью грани (Shift+1…8): точка — центр самого крупного треугольника области
-function paintSelectedFaces(f){
+// выбранные мышью грани (Shift+1…8; Ctrl+Shift+1…8 — их тела целиком):
+// точка — центр самого крупного треугольника области
+function paintSelectedFaces(f, body){
   const pos = mesh.geometry.attributes.position.array;
   const area = t => { const o = t*9;
     const ux = pos[o+3]-pos[o], uy = pos[o+4]-pos[o+1], uz = pos[o+5]-pos[o+2];
@@ -1220,16 +1254,135 @@ function paintSelectedFaces(f){
     return {point: zcArr(zcTriCentroid(pos, best)), normal: zcArr(triNormalAt(best), 6)};
   });
   const snap = takeSnapshot();
-  paintFaces(faces, f);
+  paintFaces(faces, f, body);
   pushHistory(snap);
   if(!modified){ modified = true; s_mod.textContent = 'yes'; }
-  zcUserStep(snap, 'paint_face', {faces, filament: f}, 0);
+  zcUserStep(snap, 'paint_face', body ? {faces, filament: f, body: true} : {faces, filament: f}, 0);
   hidePatch(); ppPatch = null; ppParts = null; hideChordHint();
+  scheduleAutosave();
+}
+// детали в сцене: филамент 2…8 — его цвет, 1 — как тело
+function sideRender(){
+  if(sideGroup){
+    scene.remove(sideGroup);
+    sideGroup.traverse(o => { if(o.geometry) o.geometry.dispose(); if(o.material && o.material !== mat) o.material.dispose(); });
+    sideGroup = null;
+  }
+  if(!sideObjects.length) return;
+  sideGroup = new THREE.Group();
+  sideObjects.forEach((o, k) => {
+    const g = new THREE.BufferGeometry();
+    g.setAttribute('position', new THREE.BufferAttribute(o.pos, 3));
+    g.computeVertexNormals();
+    const m = o.f > 1 ? new THREE.MeshStandardMaterial({color: FILAMENTS[o.f - 1] || '#ff00ff', flatShading: true, roughness: 0.85, metalness: 0}) : mat;
+    const M = new THREE.Mesh(g, m);
+    M.userData.sideIndex = k;
+    sideGroup.add(M);
+  });
+  scene.add(sideGroup);
+}
+function sideObjectsCopy(list){ return list.map(o => ({name: o.name, pos: o.pos, f: o.f})); }
+function sideObjectsJSON(){ return sideObjects.map(o => ({name: o.name, mesh: f32ToB64(o.pos), f: o.f})); }
+function sideObjectsFrom(list){
+  return (Array.isArray(list) ? list : []).map(x => {
+    const f = x.f | 0;
+    return {name: typeof x.name === 'string' ? x.name : '', pos: b64ToF32(typeof x.mesh === 'string' ? x.mesh : ''), f: f >= 1 && f <= 8 ? f : 1};
+  }).filter(o => o.pos.length && o.pos.length % 9 === 0);
+}
+// главное тело и детали подряд (STL, сверка проекта внутри 3MF)
+function sideAllTris(pos){
+  if(!sideObjects.length) return pos;
+  let n = pos.length;
+  for(const o of sideObjects) n += o.pos.length;
+  const out = new Float32Array(n);
+  out.set(pos);
+  let k = pos.length;
+  for(const o of sideObjects){ out.set(o.pos, k); k += o.pos.length; }
+  return out;
+}
+// Разложить детали 3MF: группы касающихся (общая вершина по ключу 0.001) —
+// в каждой самая крупная (больше треугольников, при равенстве первая) идёт в
+// главное тело, остальные — отдельными деталями. Бит в бит с split_parts (doc.rs)
+function sideSplitParts(parts){
+  const q = x => Math.fround(Math.round(x * 1000) / 1000);
+  const n = parts.length, parent = parts.map((_, i) => i);
+  const find = i => { while(parent[i] !== i){ parent[i] = parent[parent[i]]; i = parent[i]; } return i; };
+  const owner = new Map();
+  parts.forEach((pt, i) => {
+    const m = pt.tris;
+    for(let o = 0; o + 2 < m.length; o += 3){
+      const k = keyOf(q(m[o]), q(m[o+1]), q(m[o+2]));
+      const j = owner.get(k);
+      if(j === undefined) owner.set(k, i);
+      else { const a = find(j), b = find(i); if(a !== b) parent[Math.max(a, b)] = Math.min(a, b); }
+    }
+  });
+  const root = parts.map((_, i) => find(i)), mainOf = new Map();
+  for(let i = 0; i < n; i++){
+    if(!mainOf.has(root[i])) mainOf.set(root[i], i);
+    else if(parts[i].tris.length > parts[mainOf.get(root[i])].tris.length) mainOf.set(root[i], i);
+  }
+  const main = [], objs = [];
+  parts.forEach((pt, i) => {
+    if(mainOf.get(root[i]) === i){ for(let k = 0; k < pt.tris.length; k++) main.push(pt.tris[k]); }
+    else objs.push({name: pt.name || 'object ' + (i + 1), pos: Float32Array.from(pt.tris, q), f: 1});
+  });
+  return {main: new Float32Array(main), objs};
+}
+// деталь под точкой: ближайшая не дальше 0.05 мм и не дальше главного тела
+// (буква-вкладка заподлицо со стенкой: на её лице стенки нет). Бит в бит с object_at
+function sideObjectAt(P){
+  let best = -1, bd = Infinity;
+  sideObjects.forEach((o, i) => {
+    const r = nearestTri(o.pos, P);
+    if(r.tri >= 0 && r.d <= 0.05 && (best < 0 || r.d < bd)){ best = i; bd = r.d; }
+  });
+  if(best < 0) return -1;
+  return nearestTri(mesh.geometry.attributes.position.array, P).d < bd ? -1 : best;
+}
+// покраска с деталями: faces [{point, normal}] на теле и {point, obj: k} на
+// детали — деталь берёт филамент целиком; ответ по порядку точек
+function paintFacesAndObjects(faces, f, body){
+  const main = faces.filter(fc => fc.obj == null);
+  const res = main.length ? paintFaces(main, f, body) : [];
+  if(main.length === faces.length) return res;
+  let i = 0;
+  const out = [];
+  for(const fc of faces){
+    if(fc.obj == null){ out.push(res[i++]); continue; }
+    const o = sideObjects[fc.obj];
+    o.f = f;
+    out.push({filament: f, triangles: o.pos.length / 9, part: o.name});
+  }
+  sideRender();
+  return out;
+}
+// что под курсором для Ctrl+Shift+цифры: деталь {point, obj} или тело {point, normal}
+function paintHoverTarget(){
+  if(!mesh) return null;
+  const q = quadPos({clientX: lastMX, clientY: lastMY});
+  if(!q.inside) return null;
+  raycaster.setFromCamera({x: q.mx/q.w*2-1, y: -(q.my/q.h*2-1)}, q.cam);
+  const hits = raycaster.intersectObjects([mesh].concat(sideGroup ? sideGroup.children : []), false);
+  const h = hits.find(x => x.faceIndex != null);
+  if(!h) return null;
+  const k = h.object.userData.sideIndex;
+  if(k != null) return {point: zcArr(h.point), obj: k};
+  return {point: zcArr(h.point), normal: zcArr(triNormalAt(h.faceIndex), 6)};
+}
+// покрасить тело или деталь под курсором целиком (шаг истории paint_face body)
+function paintHovered(f, hov){
+  const snap = takeSnapshot();
+  paintFacesAndObjects([hov.obj != null ? {point: hov.point, obj: hov.obj} : {point: hov.point, normal: hov.normal}], f, true);
+  pushHistory(snap);
+  if(!modified){ modified = true; s_mod.textContent = 'yes'; }
+  zcUserStep(snap, 'paint_face', {faces: [hov.obj != null ? {point: hov.point} : {point: hov.point, normal: hov.normal}], filament: f, body: true}, 0);
   scheduleAutosave();
 }
 function paintsInfo(){
   const st = paintResolve();
-  return paints.map(pt => ({point: pt.p, normal: pt.n, filament: pt.f, lost: !!pt.lost}));
+  return paints.map(pt => pt.b === true ? {point: pt.p, normal: pt.n, filament: pt.f, body: true, lost: !!pt.lost}
+                                        : {point: pt.p, normal: pt.n, filament: pt.f, lost: !!pt.lost});
 }
 
 function extractEdges(){
@@ -1529,6 +1682,7 @@ function showRoundPalette(R){
     '<div style="color:var(--text);font-weight:600">' + (R.lines.join('<br>') || 'Round face') + '</div>' +
     (!hintsChk.checked ? '' :
     '<div><span class="key">Shift+1…8</span> — paint the whole round face · 1 — clear</div>' +
+    '<div><span class="key">Ctrl+Shift+1…8</span> — paint the whole body</div>' +
     '<div style="opacity:.55">Extrude, offset and bevel work on flat faces</div>' +
     '<div style="opacity:.55">Esc — deselect</div>');
   chordHint.style.left = Math.min(lastMX - vr.left + 44, vr.width - 380) + 'px';
@@ -3760,6 +3914,9 @@ function layFlatMatrix(n){
   let minZ = Infinity;
   const v = new THREE.Vector3();
   for(let i=0;i<pos.length;i+=3){ v.set(pos[i], pos[i+1], pos[i+2]).applyMatrix4(M); minZ = Math.min(minZ, v.z); }
+  // детали лежат на столе вместе с телом: низ — по всем
+  for(const o of sideObjects)
+    for(let i=0;i<o.pos.length;i+=3){ v.set(o.pos[i], o.pos[i+1], o.pos[i+2]).applyMatrix4(M); minZ = Math.min(minZ, v.z); }
   return new THREE.Matrix4().makeTranslation(0, 0, -minZ).multiply(M);
 }
 function layFlatOnFace(n){
@@ -3773,6 +3930,14 @@ function layFlatOnFace(n){
   const T = P => P.clone().applyMatrix4(M);
   pushHistory(snap);
   setMeshFromArray(out);
+  if(sideObjects.length){
+    sideObjects = sideObjects.map(o => {
+      const q = new Float32Array(o.pos.length);
+      for(let i=0;i<q.length;i+=3){ v.set(o.pos[i], o.pos[i+1], o.pos[i+2]).applyMatrix4(M); q[i] = v.x; q[i+1] = v.y; q[i+2] = v.z; }
+      return {name: o.name, pos: q, f: o.f};
+    });
+    sideRender();
+  }
   hardEdges = hardEdges.map(h => ({a: T(h.a), b: T(h.b)}));
   restoreGuides(snap.guides.map(g => ({a: T(g.a), b: T(g.b), noExt: g.noExt, curve: g.curve})));
   clearAnchors();
@@ -3860,7 +4025,7 @@ function applyBodyTransform(tris, mats, keep){
     if(mine) for(const M of (keep ? mats : mats.slice(0, 1))){
       const P = new THREE.Vector3(pt.p[0], pt.p[1], pt.p[2]).applyMatrix4(M);
       const N = new THREE.Vector3(pt.n[0], pt.n[1], pt.n[2]).applyMatrix3(new THREE.Matrix3().getNormalMatrix(M)).normalize();
-      newPaints.push({p: [P.x, P.y, P.z], n: [N.x, N.y, N.z], f: pt.f});
+      newPaints.push(paintCopy(pt, [P.x, P.y, P.z], [N.x, N.y, N.z]));
     }
   }
   for(const S of curvedSurfs){
@@ -8792,6 +8957,7 @@ function showFacePalette(){
     '<div><span class="key">Shift+1…8</span> — paint: filament ' +
       FILAMENTS.map((c, i) => '<span style="display:inline-block;width:11px;height:11px;border-radius:2px;margin:0 2px -1px 4px;background:' + c + '"></span>' + (i + 1)).join('') +
       ' · 1 — clear</div>' +
+    '<div><span class="key">Ctrl+Shift+1…8</span> — paint the whole body (part)</div>' +
     '<div><span class="key">Del</span> — Delete face</div>' +
     '<div style="opacity:.55">Esc — deselect</div>');
   chordHint.style.left = Math.min(lastMX - vr.left + 44, vr.width - 380) + 'px';
@@ -11847,7 +12013,8 @@ function takeSnapshot(){
     guides: guides.map(g=>({a: g.a.clone(), b: g.b.clone(), noExt: g.noExt, curve: g.curve})),
     hard: hardEdges.map(h=>({a: h.a.clone(), b: h.b.clone()})),
     sketches: JSON.parse(JSON.stringify(textSketches)),
-    paints: paints.map(pt => ({p: pt.p.slice(), n: pt.n.slice(), f: pt.f})),
+    paints: paints.map(pt => paintCopy(pt)),
+    objects: sideObjectsCopy(sideObjects),
     // круглые поверхности откатываются вместе с сеткой (поворот тела меняет их c/e)
     surfs: JSON.parse(JSON.stringify(curvedSurfs))
   };
@@ -11871,7 +12038,9 @@ function applySnapshot(s){
   for(const sa of s.anchors){ const a = makeAnchor(sa.pos); if(sa.bend) a.bend = sa.bend; }
   restoreGuides(s.guides || []);
   textSketches = JSON.parse(JSON.stringify(s.sketches || []));
-  paints = (s.paints || []).map(pt => ({p: pt.p.slice(), n: pt.n.slice(), f: pt.f}));
+  paints = (s.paints || []).map(pt => paintCopy(pt));
+  // снимок без objects (base из истории) — детали остаются, как были
+  if(Array.isArray(s.objects)){ sideObjects = sideObjectsCopy(s.objects); sideRender(); }
   // снимок без surfs (base старого проекта) — текущие остаются, как было
   if(Array.isArray(s.surfs)) curvedSurfs = JSON.parse(JSON.stringify(s.surfs));
   deselect(); closePopup(); tipHide(); hidePatch(); ppPatch=null;
@@ -12411,6 +12580,7 @@ async function rebuild(){
   // имена деталей и горячие точки — точки на прежней сетке, на новой они
   // указывают в пустоту (бит в бит с clear_parts в doc.rs)
   partNames = []; hotspots = []; partsUI(); markHotspotsInScene();
+  sideObjects = []; sideRender();
   // круглая грань цилиндра и шар — записями, как у отверстий
   if(!(engine === 'csg' && shape === 'wheel' && HAS_SERVER)){
     const r = clampN(p.dia, 2, 400) / 2;
@@ -12489,9 +12659,11 @@ function projectData(){
     camera: {yaw, pitch, camDist, target: v3a(camTarget)},
     sketches: textSketches,
     measures: measures.map(m => ({id: m.id, a: m.a, b: m.b, c: m.c})),
-    paints: paints.map(pt => ({p: pt.p, n: pt.n, f: pt.f})),
+    paints: paints.map(pt => pt.b === true ? {p: pt.p, n: pt.n, f: pt.f, b: true} : {p: pt.p, n: pt.n, f: pt.f}),
     surfs: curvedSurfs,
-    history: zcHistToJSON()
+    history: zcHistToJSON(),
+    // отдельные детали — ключ только у проекта с ними (прежние проекты те же)
+    ...(sideObjects.length ? {objects: sideObjectsJSON()} : {})
   };
 }
 function loadProjectData(d, name){
@@ -12520,13 +12692,14 @@ function loadProjectData(d, name){
   curveSeq = Math.max(d.curveSeq || 0, ...guides.map(g=>g.curve || 0), 0);
   textSketches = JSON.parse(JSON.stringify(d.sketches || []));
   partNames = (d.parts || []).map(x => ({name: x.name, p: x.p.slice()}));
+  sideObjects = sideObjectsFrom(d.objects); sideRender();
   hotspots = (d.hotspots || []).map(x => ({name: x.name, p: x.p.slice()}));
   traceLoad(d.trace);
   partsUI(); markHotspotsInScene();
   measures = (d.measures || []).map(m => ({id: m.id, a: m.a.slice(), b: m.b.slice(), c: m.c | 0}));
   measureSeq = Math.max(0, ...measures.map(m => m.id));
   measuresRender();
-  paints = (d.paints || []).map(pt => ({p: pt.p.slice(), n: pt.n.slice(), f: pt.f | 0})).filter(pt => pt.f >= 2 && pt.f <= 8);
+  paints = (d.paints || []).map(pt => paintCopy(Object.assign({}, pt, {f: pt.f | 0}))).filter(pt => pt.f >= 1 && pt.f <= 8); // 1 — только поверх краски тела
   curvedSurfs = Array.isArray(d.surfs) ? d.surfs.map(S => Object.assign({}, S)) : [];
   paintRender();
   if(d.camera){
@@ -12841,6 +13014,7 @@ function importMeshArray(raw, name){
   setMeshFromArray(arr);
   restoreGuides([]); clearAnchors(); curveSeq = 0; hardEdges = []; paints = []; curvedSurfs = [];
   partNames = []; hotspots = []; partsUI(); markHotspotsInScene();   // как clear_parts в doc.rs
+  sideObjects = []; sideRender();
   cleanupMesh();
   tidySlivers();   // в чужих сетках щепки обычное дело
   healImportCracks();
@@ -12862,8 +13036,7 @@ function importMeshArray(raw, name){
 }
 
 // --- геометрия для экспорта: вершины без дублей (ключ 0.001 мм) ---
-function indexedMesh(){
-  const pos = mesh.geometry.attributes.position.array;
+function indexedMesh(pos = mesh.geometry.attributes.position.array){
   const map = new Map(), verts = [], tris = [], src = [];
   for(let i=0;i<pos.length;i+=9){
     const f = [];
@@ -12879,7 +13052,7 @@ function indexedMesh(){
   return {verts, tris, src};
 }
 function buildSTL(){
-  const pos = mesh.geometry.attributes.position.array;
+  const pos = sideAllTris(mesh.geometry.attributes.position.array);
   const cnt = pos.length/9;
   const buf = new ArrayBuffer(84 + cnt*50);
   const dv = new DataView(buf);
@@ -12955,23 +13128,38 @@ const ZCAD_IN_3MF = 'Metadata/zerocad.zcad';
 // s < 3 — полубайт s<<2 («4» — филамент 1, «8» — 2), s ≥ 3 — «C» и (s−3),
 // полубайты в строке в обратном порядке: 3 → «0C», 4 → «1C»
 const paintCode = f => f < 3 ? (f << 2).toString(16).toUpperCase() : (f - 3).toString(16).toUpperCase() + 'C';
-function build3MF(){
-  const {verts, tris, src} = indexedMesh();
-  const st = paints.length ? paintResolve() : null;
-  const enc = new TextEncoder();
-  const xml = ['<?xml version="1.0" encoding="UTF-8"?>',
-    '<model unit="millimeter" xml:lang="en-US" xmlns="http://schemas.microsoft.com/3dmanufacturing/core/2015/02"' +
-      ' xmlns:slic3rpe="http://schemas.slic3r.org/3mf/2017/06">',
-    '<metadata name="Application">ZeroCAD ' + window.ZC_BUILD + '</metadata>',
-    '<resources><object id="1" type="model"><mesh><vertices>'];
+// <mesh>…</mesh> объекта 3MF; fOf — филамент треугольника по исходному номеру
+function mesh3MFXml(pos, fOf){
+  const {verts, tris, src} = indexedMesh(pos);
+  const xml = ['<mesh><vertices>'];
   for(const v of verts) xml.push('<vertex x="' + v[0].toFixed(4) + '" y="' + v[1].toFixed(4) + '" z="' + v[2].toFixed(4) + '"/>');
   xml.push('</vertices><triangles>');
   tris.forEach((t, k) => {
-    const f = st ? st[src[k]] : 0;
+    const f = fOf(src[k]);
     const paint = f > 1 ? ' paint_color="' + paintCode(f) + '" slic3rpe:mmu_segmentation="' + paintCode(f) + '"' : '';
     xml.push('<triangle v1="' + t[0] + '" v2="' + t[1] + '" v3="' + t[2] + '"' + paint + '/>');
   });
-  xml.push('</triangles></mesh></object></resources>', '<build><item objectid="1"/></build>', '</model>');
+  return xml.join('\n') + '\n</triangles></mesh>';
+}
+const xmlAttr = t => String(t).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+// главное тело — объект 1 с покраской; каждая отдельная деталь — свой объект
+// со своим именем и филаментом и свой пункт сборки: слайсер видит детали
+// (бит в бит с write_with в threemf.rs)
+function build3MF(){
+  const st = paints.length ? paintResolve() : null;
+  const enc = new TextEncoder();
+  let x = '<?xml version="1.0" encoding="UTF-8"?>\n' +
+    '<model unit="millimeter" xml:lang="en-US" xmlns="http://schemas.microsoft.com/3dmanufacturing/core/2015/02"' +
+      ' xmlns:slic3rpe="http://schemas.slic3r.org/3mf/2017/06">\n' +
+    '<metadata name="Application">ZeroCAD ' + window.ZC_BUILD + '</metadata>\n' +
+    '<resources><object id="1" type="model">' + mesh3MFXml(mesh.geometry.attributes.position.array, t => st ? st[t] : 0) + '</object>';
+  sideObjects.forEach((o, i) => {
+    x += '\n<object id="' + (i + 2) + '" name="' + xmlAttr(o.name) + '" type="model">' + mesh3MFXml(o.pos, () => o.f) + '</object>';
+  });
+  x += '</resources>\n<build><item objectid="1"/>';
+  sideObjects.forEach((o, i) => { x += '<item objectid="' + (i + 2) + '"/>'; });
+  x += '</build>\n</model>';
+  const xml = [x];
   return makeZipStore([
     {name: '[Content_Types].xml', data: enc.encode(
       '<?xml version="1.0" encoding="UTF-8"?>\n<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">' +
@@ -13062,7 +13250,7 @@ async function parse3MF(buf){
   const unit = top.doc.documentElement.getAttribute('unit') || 'millimeter';
   const scale = UNIT_MM[unit];
   if(!scale) throw new Error('unknown unit ' + unit);
-  const out = [], v = new THREE.Vector3();
+  const out = [], parts = [], v = new THREE.Vector3();
   const emit = async (path, id, M, depth) => {
     if(depth > 16) throw new Error('components nest too deep');
     const obj = (await model(path)).objs.get(id);
@@ -13074,12 +13262,15 @@ async function parse3MF(buf){
       for(const e of mesh3.getElementsByTagNameNS('*', 'vertex'))
         vs.push(v.set(+e.getAttribute('x'), +e.getAttribute('y'), +e.getAttribute('z')).applyMatrix4(M).multiplyScalar(scale).toArray());
       const flip = M.determinant() < 0; // зеркальный сдвиг выворачивает обход
+      const part = [];
       for(const t of mesh3.getElementsByTagNameNS('*', 'triangle')){
         let ids = [+t.getAttribute('v1'), +t.getAttribute('v2'), +t.getAttribute('v3')];
         if(flip) ids = [ids[0], ids[2], ids[1]];
         if(ids.some(i => !vs[i])) throw new Error('a triangle refers to a missing vertex');
-        for(const i of ids) out.push(vs[i][0], vs[i][1], vs[i][2]);
+        for(const i of ids){ out.push(vs[i][0], vs[i][1], vs[i][2]); part.push(vs[i][0], vs[i][1], vs[i][2]); }
       }
+      // деталь — каждый сеточный объект со своим именем (read_parts в threemf.rs)
+      if(part.length) parts.push({name: obj.getAttribute('name') || '', tris: new Float32Array(part)});
       return;
     }
     for(const c of obj.getElementsByTagNameNS('*', 'component'))
@@ -13090,13 +13281,22 @@ async function parse3MF(buf){
   let project = null;
   const zc = await text(ZCAD_IN_3MF);
   if(zc) try{ project = JSON.parse(zc); }catch(_){}
-  return {tris: new Float32Array(out), project, unit};
+  return {tris: new Float32Array(out), parts, project, unit};
 }
 // проект внутри 3MF годится, только если сетка та же: объём и габариты
 // совпадают (файл не правили в слайсере или другой программе)
 function projectMatchesMesh(project, tris){
   if(!project || project.format !== PROJECT_FORMAT || !project.mesh) return false;
-  const pm = b64ToF32(project.mesh);
+  // сетка 3MF — главное тело и отдельные детали подряд
+  let pm = b64ToF32(project.mesh);
+  if(Array.isArray(project.objects)){
+    const objs = project.objects.map(o => b64ToF32(typeof o.mesh === 'string' ? o.mesh : ''));
+    const all = new Float32Array(pm.length + objs.reduce((a, m) => a + m.length, 0));
+    all.set(pm);
+    let k = pm.length;
+    for(const m of objs){ all.set(m, k); k += m.length; }
+    pm = all;
+  }
   const b1 = new THREE.Box3().setFromArray(pm), b2 = new THREE.Box3().setFromArray(tris);
   const v1 = meshVolumeOf(pm), v2 = meshVolumeOf(tris);
   return Math.abs(v1 - v2) <= Math.max(0.01, Math.abs(v1) * 1e-6)
@@ -13112,7 +13312,10 @@ async function import3MF(buf, name){
     projectHandle = null; setProjectDirty(true);
     return 'project';
   }
-  importMeshArray(r.tris, name);
+  // касающиеся объекты — отдельными деталями, без сварки с телом
+  const sp = sideSplitParts(r.parts);
+  importMeshArray(sp.main, name);
+  if(sp.objs.length){ sideObjects = sp.objs; sideRender(); }
   if(r.project) warnTip('The 3MF was changed in another program — opened its mesh only');
   return 'mesh';
 }
@@ -14060,14 +14263,23 @@ window.addEventListener('keydown', e=>{
     showChordHint();
     return;
   }
-  // Shift+1…8 — покрасить выбранные грани филаментом (1 — снять покраску)
+  // Shift+1…8 — покрасить выбранные грани филаментом (1 — снять покраску);
+  // Ctrl+Shift+1…8 — тело целиком: отдельная деталь под курсором, иначе тела
+  // выбранных граней, иначе тело под курсором
   {
     const dm = /^Digit([1-8])$/.exec(e.code);
-    if(dm && e.shiftKey && !e.ctrlKey && !e.altKey && !e.metaKey && !activeTool && !exLive
+    if(dm && e.shiftKey && !e.altKey && !e.metaKey && !activeTool && !exLive
        && document.activeElement.tagName !== 'INPUT'){
-      if(!ppParts || !ppParts.length){ warnTip('Select a face to paint it'); return; }
+      const body = e.ctrlKey;
+      const hov = body ? paintHoverTarget() : null;
+      if(hov && (hov.obj != null || !ppParts || !ppParts.length)){
+        e.preventDefault();
+        try{ paintHovered(+dm[1], hov); }catch(err){ warnTip(err.message); }
+        return;
+      }
+      if(!ppParts || !ppParts.length){ warnTip(body ? 'Point at a body or part (or select its face) to paint it' : 'Select a face to paint it'); return; }
       e.preventDefault();
-      try{ paintSelectedFaces(+dm[1]); }catch(err){ warnTip(err.message); }
+      try{ paintSelectedFaces(+dm[1], body); }catch(err){ warnTip(err.message); }
       return;
     }
   }
@@ -18043,7 +18255,10 @@ function zcSummary(){
     folded_edges: fk[0],
     // клинья: треугольники навстречу, но расходятся — честное тонкое лезвие
     thin_wedges: fk[1],
-    undo_steps: undoStack.length
+    undo_steps: undoStack.length,
+    // отдельные детали — только у модели с ними (прежние ответы те же)
+    ...(sideObjects.length ? {objects: sideObjects.map(o => ({name: o.name, triangles: o.pos.length / 9,
+      volume_mm3: +meshVolumeOf(o.pos).toFixed(3), filament: o.f}))} : {})
   };
 }
 function sliverCount(pos){
@@ -18804,7 +19019,9 @@ const ZC_COMMANDS = {
       const str = String(a.text || '').toUpperCase();
       textLayout(str); // неизвестный {знак} — ошибка с именами известных
       if(!textHasInk(str)) throw new Error('no printable letters (A–Z, 0–9) or {symbols}');
-      const h = Math.max(3, +a.height || 10), d = snapMM(+a.depth || 0);
+      // глубина — до 0.01 мм (snapMM давал 0.1: вкладка 0.84 становилась 0.8).
+      // Бит в бит с add_text (src/doc.rs)
+      const h = Math.max(3, +a.height || 10), d = Math.round((+a.depth || 0) / 0.01) * 0.01;
       if(a.wrap != null && a.project) throw new Error('give wrap or project, not both');
       const rot = a.rotate == null ? 0 : +a.rotate;
       if(!Number.isFinite(rot)) throw new Error('rotate must be a number of degrees');
@@ -19287,11 +19504,18 @@ const ZC_COMMANDS = {
   paint_face: {
     // то же, что Shift+1…8 по выбранным граням: покраска филаментом
     run(a){
-      const f = Math.round(+a.filament);
+      const f = Math.round(+a.filament), body = !!a.body;
       const list = Array.isArray(a.faces) ? a.faces : [{point: a.point, normal: a.normal}];
       if(!list.length) throw new Error('give point (and normal) or faces');
       const faces = list.map((fc, i) => {
         const P = zcV3(fc.point, 'faces[' + i + '].point');
+        // точка на отдельной детали: деталь красится целиком (только body: true)
+        const k = sideObjectAt(P);
+        if(k >= 0){
+          if(!body) throw new Error('faces[' + i + '].point is on the separate part "' + sideObjects[k].name + '" — paint it whole with body: true');
+          if(!(f >= 1 && f <= 8)) throw new Error('filament must be 1…8');
+          return {point: [P.x, P.y, P.z], obj: k};
+        }
         let n = fc.normal ? zcV3(fc.normal, 'faces[' + i + '].normal').normalize() : null;
         const t = zcFaceAt(P, n);
         if(t < 0) throw new Error('no face at faces[' + i + '].point');
@@ -19300,7 +19524,7 @@ const ZC_COMMANDS = {
       });
       if(activeTool) setActiveTool(null);
       const snap = takeSnapshot();
-      const res = paintFaces(faces, f);
+      const res = paintFacesAndObjects(faces, f, body);
       pushHistory(snap);
       if(!modified){ modified = true; s_mod.textContent = 'yes'; }
       return Object.assign({faces: res, paints: paintsInfo()}, zcSummary());

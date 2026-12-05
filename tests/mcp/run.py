@@ -1597,7 +1597,8 @@ def the_shelf_survives_a_mirror_and_a_text():
     closed(d, 'move with a copy')
     d = call('add_text', {'text': 'ZC', 'center': [88.0809, 83.2547, 2], 'normal': [0, 0, 1], 'height': 5.2, 'depth': 0.51})
     closed(d, 'raised text on the joined copies')
-    near(d['volume_change_mm3'], 16.556, 0.01, 'raised text volume')
+    # глубина 0.51 больше не округляется до 0.5 (шаг 0.01): было 16.556
+    near(d['volume_change_mm3'], 16.722, 0.01, 'raised text volume')
 
     call('import_3mf', {'path': FINAL})
     d = call('transform_body', {'move': [-1.44, -4.06, 3.73], 'copies': 1})

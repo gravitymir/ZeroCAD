@@ -107,7 +107,7 @@ _Сгенерировано из `web/tools.js` и `web/tools_native.js` скр�
 
 ### `get_state`
 
-Current model: triangle count, volume (mm³), bounding box, open edges (0 = closed solid), drawn lines, undo steps.
+Current model: triangle count, volume (mm³), bounding box, open edges (0 = closed solid), drawn lines, undo steps, folded_edges (mesh defects: a triangle lying back on its neighbour — should be 0), thin_wedges (honest knife-thin blades of material where two faces meet at under ~11°, e.g. a cut almost along a sloped wall), and round_faces — every hole, cylinder, cone and sphere still on the mesh with kind, hole (true = faces look at the axis), diameter (cone: diameter1, diameter2), center (start on the axis), axis and length in mm.
 
 Без параметров.
 
@@ -187,7 +187,7 @@ Open a ZeroCAD project (.zcad, written by save_file or the File menu), replacing
 
 ### `import_3mf`
 
-Open a 3MF file, replacing the current model (undo brings it back). A 3MF written by ZeroCAD opens as the full project; one from another program (or edited there) opens as its mesh, converted to mm from its unit, with component transforms applied. Answer says opened: project or mesh.
+Open a 3MF file, replacing the current model (undo brings it back). A 3MF written by ZeroCAD opens as the full project; one from another program (or edited there) opens as its mesh, converted to mm from its unit, with component transforms applied. Objects that touch each other (share vertices, like letters inlaid in a pocket of a wall) are not welded: in each touching group the largest object becomes the main body and the others separate parts — listed as objects [{name, triangles, volume_mm3, filament}], painted whole with paint_face body: true, exported as their own objects; mesh edits (extrude, booleans…) work on the main body only, lay_flat turns the parts too. Answer says opened: project or mesh.
 
 | параметр | тип | нужен | описание |
 |---|---|---|---|
@@ -204,7 +204,7 @@ Save the model to a file — the same as the File menu. format: zcad (the ZeroCA
 
 ### `export_stl`
 
-Export the model as a binary STL (millimetres) for 3D printing. The server saves it to its exports folder and returns the file path; the answer says whether the mesh is printable (closed, no edges shared by 3+ triangles).
+Export the model as a binary STL (millimetres) for 3D printing, with separate parts included. The server saves it to its exports folder and returns the file path; the answer says whether the mesh is printable (closed, no edges shared by 3+ triangles).
 
 | параметр | тип | нужен | описание |
 |---|---|---|---|
@@ -212,7 +212,7 @@ Export the model as a binary STL (millimetres) for 3D printing. The server saves
 
 ### `export_3mf`
 
-Export the model as 3MF (millimetres, accepted by PrusaSlicer, Bambu Studio, Orca, Cura). The whole ZeroCAD project (lines, points, hard edges) rides inside, so import_3mf or Open… in the editor restores it fully; slicers ignore that part. The server saves the file to its exports folder and returns the path.
+Export the model as 3MF (millimetres, accepted by PrusaSlicer, Bambu Studio, Orca, Cura). The whole ZeroCAD project (lines, points, hard edges) rides inside, so import_3mf or Open… in the editor restores it fully; slicers ignore that part. Separate parts (objects in get_state) are written as their own objects with their filament, so the slicer sees each part. The server saves the file to its exports folder and returns the path.
 
 | параметр | тип | нужен | описание |
 |---|---|---|---|
@@ -503,7 +503,7 @@ Put text on a face, centred at a point: depth > 0 embosses (raised letters), dep
 | `normal` | [x, y, z] | да | outward normal of that face |
 | `text` | string | да |  |
 | `height` | number | да | letter height, mm (≥ 3) |
-| `depth` | number | да | mm: + raised, − engraved, 0 outline |
+| `depth` | number | да | mm, to 0.01 (0.84 stays 0.84): + raised, − engraved, 0 outline |
 | `project` | boolean |  | project the text onto the surface along -normal (seen from the normal side it stays flat) |
 | `rotate` | number |  | degrees, with project: turns the line in its plane counter-clockwise as seen from the normal side (-10 = 10° clockwise) |
 | `wrap` | object |  | cylinder to wrap around: axis_point and axis direction (default [0, 0, 1]) — поля: `axis_point`, `axis` |
@@ -579,7 +579,7 @@ Texture the surface (displacement, like texture tools in slicers): the faces are
 
 ### `paint_face`
 
-Paint faces with a filament for multi-colour printing — the same as Shift+1…8 on selected faces in the editor. The whole face region under the point is painted (what a click selects: up to edges and drawn lines); a point on a fillet made by bevel_edges / Ctrl+B paints the whole rounded surface — all its strips, ball corners and the coves joining them. filament 1 is the main one (clears the paint), 2–8 are the other filaments (AMS slots on a Bambu printer). The paint follows the face if it is extruded along its normal. export_3mf writes it per triangle as paint_color (Bambu Studio, OrcaSlicer) and slic3rpe:mmu_segmentation (PrusaSlicer).
+Paint faces with a filament for multi-colour printing — the same as Shift+1…8 on selected faces in the editor. The whole face region under the point is painted (what a click selects: up to edges and drawn lines); a point on a fillet made by bevel_edges / Ctrl+B paints the whole rounded surface — all its strips, ball corners and the coves joining them. filament 1 is the main one (clears the paint), 2–8 are the other filaments (AMS slots on a Bambu printer). The paint follows the face if it is extruded along its normal. body: true paints whole bodies instead of faces (a part with all its posts in one call); a point on a separate part from import_3mf (objects in get_state) sets that part's filament and needs body: true. export_3mf writes it per triangle as paint_color (Bambu Studio, OrcaSlicer) and slic3rpe:mmu_segmentation (PrusaSlicer).
 
 | параметр | тип | нужен | описание |
 |---|---|---|---|
@@ -587,6 +587,7 @@ Paint faces with a filament for multi-colour printing — the same as Shift+1…
 | `normal` | [x, y, z] |  | optional face normal to choose between faces meeting at the point |
 | `faces` | массив object |  | several faces at once: [{point, normal}] instead of point/normal |
 | `filament` | integer | да | 1–8; 1 clears the paint |
+| `body` | boolean |  | paint the whole body under each point at once — the connected part of the mesh (triangles sharing vertices, as transform_body picks it), like Ctrl+Shift+1…8 in the editor; the paint stays on the body when its faces are later cut or extruded |
 
 ### `get_paints`
 

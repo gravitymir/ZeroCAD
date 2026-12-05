@@ -2,8 +2,9 @@
 (/mcp) и документом на сервере без вкладки (/mcp?headless=1, src/doc.rs);
 ответы и STL должны совпасть до байта.
 
-Вкладка должна считать булевы движком exact (как сервер: Manifold на сервере
-нет) — в консоли вкладки: zc.boolEngine('exact'). Иначе скрипт остановится.
+Вкладка должна считать булевы тем же движком, что сервер, — boolmesh, он у
+вкладки по умолчанию (свежая вкладка). С zc.boolEngine('exact') сверка даёт
+сотни ложных расхождений; с 'manifold' скрипт остановится.
 Только на тестовом сервере:
 
     python tests/mcp/headless_parity.py [--url http://127.0.0.1:9012/mcp]
@@ -126,6 +127,29 @@ def sliver_3mf(path):
 
 
 sliver_3mf('exports/parity_sliver.3mf')
+
+
+def touching_3mf(path):
+    """два касающихся объекта (кубы 20 мм бок о бок, общая грань x = 20) и
+    третий отдельно: касающийся становится отдельной деталью, без сварки"""
+    import zipfile
+    t = [(0, 2, 1), (0, 3, 2), (4, 5, 6), (4, 6, 7), (0, 1, 5), (0, 5, 4), (1, 2, 6), (1, 6, 5), (2, 3, 7), (2, 7, 6), (3, 0, 4), (3, 4, 7)]
+    def box(x0, sx, name, oid):
+        v = [(x0 + x * sx, y * 20, z * 20) for x, y, z in [(0, 0, 0), (1, 0, 0), (1, 1, 0), (0, 1, 0), (0, 0, 1), (1, 0, 1), (1, 1, 1), (0, 1, 1)]]
+        return (['<object id="%d" name="%s" type="model"><mesh><vertices>' % (oid, name)] +
+                ['<vertex x="%s" y="%s" z="%s"/>' % p for p in v] + ['</vertices><triangles>'] +
+                ['<triangle v1="%d" v2="%d" v3="%d"/>' % f for f in t] + ['</triangles></mesh></object>'])
+    xml = ['<?xml version="1.0" encoding="UTF-8"?>',
+           '<model unit="millimeter" xmlns="http://schemas.microsoft.com/3dmanufacturing/core/2015/02"><resources>']
+    xml += box(0, 20, 'wall', 1) + box(20, 6, 'tab &amp; co', 2) + box(60, 20, 'far', 3)
+    xml += ['</resources><build><item objectid="1"/><item objectid="2"/><item objectid="3"/></build></model>']
+    with zipfile.ZipFile(path, 'w', zipfile.ZIP_DEFLATED) as z:
+        z.writestr('[Content_Types].xml', '<?xml version="1.0" encoding="UTF-8"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="model" ContentType="application/vnd.ms-package.3dmanufacturing-3dmodel+xml"/></Types>')
+        z.writestr('_rels/.rels', '<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Target="/3D/3dmodel.model" Id="rel0" Type="http://schemas.microsoft.com/3dmanufacturing/2013/01/3dmodel"/></Relationships>')
+        z.writestr('3D/3dmodel.model', chr(10).join(xml))
+
+
+touching_3mf('exports/parity_touching.3mf')
 
 
 def clean_zcad(path):
@@ -604,6 +628,44 @@ CHAINS = [
      ('get_paints', {}),
      ('export_3mf', {'name': 'parity_paint_move'}),
      ('get_state', {}), ('get_history', {})],
+    # покраска тела целиком (body: true): грань поверх тела, филамент 1 на
+    # грани тела, тело едет с переносом и выдавливанием; снятие тела снимает
+    # и грани на нём; текст с глубиной 0.84 (не округляется до 0.8)
+    [('new_shape', {'shape': 'cube', 'size': 20}),
+     ('transform_body', {'move': [40, 0, 0], 'copies': 1}),
+     ('paint_face', {'point': [50, 10, 20], 'normal': [0, 0, 1], 'filament': 4, 'body': True}),
+     ('paint_face', {'point': [50, 10, 20], 'normal': [0, 0, 1], 'filament': 2}),
+     ('paint_face', {'point': [50, 10, 0], 'normal': [0, 0, -1], 'filament': 1}),
+     ('paint_face', {'point': [10, 10, 20], 'filament': 1}),
+     ('get_paints', {}),
+     ('extrude_face', {'point': [50, 10, 20], 'normal': [0, 0, 1], 'distance': 5}),
+     ('transform_body', {'body_point': [50, 10, 25], 'move': [0, 30, 0]}),
+     ('get_paints', {}),
+     ('export_3mf', {'name': 'parity_paint_body'}),
+     ('undo', {}), ('get_paints', {}),
+     ('add_text', {'text': 'HI', 'center': [10, 10, 20], 'normal': [0, 0, 1], 'height': 8, 'depth': -0.84}),
+     ('paint_face', {'faces': [{'point': [10, 10, 0]}, {'point': [50, 10, 0]}], 'filament': 6, 'body': True}),
+     ('get_paints', {}),
+     ('paint_face', {'point': [10, 10, 0], 'filament': 1, 'body': True}),
+     ('export_3mf', {'name': 'parity_paint_body2'}),
+     ('get_state', {}), ('get_history', {})],
+    # многодетальный 3MF: касающийся объект — отдельная деталь (своя сетка и
+    # филамент), красится только целиком, уходит в 3MF своим объектом, в STL —
+    # вместе; K кладёт детали вместе с телом; свой 3MF открывается с деталями
+    [('new_shape', {'shape': 'cube', 'size': 10}),
+     ('import_3mf', {'path': 'parity_touching.3mf'}),
+     ('paint_face', {'point': [23, 10, 20], 'filament': 4}),                                   # ошибка: деталь — только целиком
+     ('paint_face', {'point': [23, 10, 20], 'filament': 4, 'body': True}),
+     ('paint_face', {'faces': [{'point': [26, 10, 10]}, {'point': [70, 10, 20], 'normal': [0, 0, 1]}], 'filament': 2, 'body': True}),
+     ('paint_face', {'point': [10, 10, 20], 'filament': 7}),
+     ('get_state', {}), ('get_paints', {}),
+     ('export_3mf', {'name': 'parity_touching_out'}),
+     ('extrude_face', {'point': [10, 10, 20], 'normal': [0, 0, 1], 'distance': 3}),
+     ('undo', {}), ('undo', {}),
+     ('lay_flat', {'point': [0, 10, 10], 'normal': [-1, 0, 0]}),
+     ('export_3mf', {'name': 'parity_touching_out2'}),
+     ('import_3mf', {'path': 'parity_touching_out2.3mf'}),
+     ('get_state', {}), ('get_history', {})],
     # запасной BSP: в модели открытая сетка (коробка без крышки) — точная
     # булева не берёт ничего. Карман и подъём на цилиндре рядом, вдавленный
     # текст на стенке коробки и на цилиндре, фаска дна коробки; выдавливание
@@ -751,7 +813,7 @@ for headless in (False, True):
         for tool, args in chain:
             r = call(tool, args, headless)
             if not headless and r.get('boolean') == 'manifold':
-                sys.exit('the tab computes booleans with Manifold — run zc.boolEngine("exact") in its console first')
+                sys.exit('the tab computes booleans with Manifold — run zc.boolEngine("boolmesh") in its console first')
             rs.append(tidy(tool, r))
         stl, _ = stl_of(headless, 'parity_%d_%s' % (k, 'srv' if headless else 'tab'))
         outs[headless].append((rs, stl, call('get_history', {}, headless), hard_of(headless, seq0)))

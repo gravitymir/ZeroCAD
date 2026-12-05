@@ -48,6 +48,8 @@ struct Snap {
     /// круглые поверхности (surfs): сетка и они откатываются вместе
     surfs: Json,
     hist: Vec<Json>,
+    /// отдельные детали из 3MF (objects): покраска детали откатывается
+    objects: Json,
 }
 
 #[derive(Clone)]
@@ -135,7 +137,7 @@ impl Doc {
     fn snap(&self) -> Snap {
         Snap { mesh: self.mesh.clone(), guides: self.guides.clone(), hard: self.hard.clone(), anchors: self.anchors.clone(),
                sketches: self.sketches.clone(), paints: self.paints.clone(), surfs: self.get("surfs").cloned().unwrap_or_else(arr),
-               hist: self.hist.clone() }
+               hist: self.hist.clone(), objects: self.get("objects").cloned().unwrap_or_else(arr) }
     }
     fn push_undo(&mut self, s: Snap) {
         self.pushes += 1;
@@ -173,7 +175,7 @@ impl Doc {
             Json::Arr(self.hist.clone())
         };
         let get = |k: &str, dflt: Json| self.get(k).cloned().unwrap_or(dflt);
-        Json::obj(vec![
+        let mut out = Json::obj(vec![
             ("format", Json::str("zerocad")),
             ("version", get("version", Json::Num(1.0))),
             ("build", Json::str(crate::BUILD)),
@@ -195,7 +197,13 @@ impl Doc {
             ("surfs", get("surfs", arr())),
             ("history", hist),
             ("name", Json::Str(self.name.clone())),
-        ])
+        ]);
+        // отдельные детали — ключ только у проекта с ними (прежние проекты те же)
+        let objs = get("objects", arr());
+        if Doc::len_of(&objs) > 0 {
+            obj_set(&mut out, "objects", objs);
+        }
+        out
     }
     fn save(&mut self) {
         let data = self.project().dump().into_bytes();
@@ -522,7 +530,7 @@ fn summary(d: &Doc) -> Vec<(&'static str, Json)> {
         }
     }
     let fk = zc_core::fold_kinds(p);
-    vec![
+    let mut out = vec![
         ("triangles", Json::Num((p.len() / 9) as f64)),
         ("volume_mm3", Json::Num(fixed(mesh_volume(p), 3))),
         ("bbox_min", r3(lo)),
@@ -536,7 +544,18 @@ fn summary(d: &Doc) -> Vec<(&'static str, Json)> {
         ("folded_edges", Json::Num(fk.0 as f64)),
         ("thin_wedges", Json::Num(fk.1 as f64)),
         ("undo_steps", Json::Num(d.undo.len() as f64)),
-    ]
+    ];
+    // отдельные детали — только у модели с ними (прежние ответы те же)
+    let objs = objects_of(d);
+    if !objs.is_empty() {
+        out.push(("objects", Json::Arr(objs.iter().map(|o| Json::obj(vec![
+            ("name", Json::Str(o.name.clone())),
+            ("triangles", Json::Num((o.mesh.len() / 9) as f64)),
+            ("volume_mm3", Json::Num(fixed(mesh_volume(&o.mesh), 3))),
+            ("filament", Json::Num(o.f)),
+        ])).collect())));
+    }
+    out
 }
 
 // ---------------- команды ----------------
@@ -655,6 +674,110 @@ fn new_shape(d: &mut Doc, a: &Json) -> Result<Json, String> {
 fn clear_parts(d: &mut Doc) {
     d.set("parts", arr());
     d.set("hotspots", arr());
+    d.set("objects", arr());
+}
+
+// ---------------- отдельные детали (objects) ----------------
+// Объекты 3MF, которые касаются других (общие вершины — буквы-вкладка в
+// кармане стенки), не сливаются с главным телом: в одной сетке они сварились
+// бы по общим вершинам, покраска растекалась бы на стенку, а стык давал
+// загибы. Такая деталь — своя сетка и свой филамент {name, mesh, f}: видна,
+// красится целиком (paint_face body: true), уходит в 3MF своим объектом и в
+// STL вместе со всеми. Правки сетки (выдавливание, булевы…) — только по
+// главному телу; положить на стол (lay_flat) поворачивает и детали
+
+/// деталь: имя, треугольники, филамент (1 — основной)
+pub struct SideObj {
+    pub name: String,
+    pub mesh: Vec<f32>,
+    pub f: f64,
+}
+fn objects_of(d: &Doc) -> Vec<SideObj> {
+    let Some(Json::Arr(l)) = d.get("objects") else { return Vec::new() };
+    l.iter()
+        .map(|x| SideObj {
+            name: x.get("name").and_then(Json::as_str).unwrap_or("").to_string(),
+            mesh: x.get("mesh").and_then(Json::as_str).map(b64_f32).unwrap_or_default(),
+            f: { let f = num(x.get("f")); if (1.0..=8.0).contains(&f) { f } else { 1.0 } },
+        })
+        .collect()
+}
+fn objects_json(l: &[SideObj]) -> Json {
+    Json::Arr(l.iter().map(|o| Json::obj(vec![("name", Json::Str(o.name.clone())), ("mesh", Json::Str(f32_b64(&o.mesh))), ("f", Json::Num(o.f))])).collect())
+}
+/// все треугольники: главное тело и детали подряд (STL, сверка проекта в 3MF)
+fn all_tris(d: &Doc) -> Vec<f32> {
+    let mut out = d.mesh.clone();
+    for o in objects_of(d) {
+        out.extend_from_slice(&o.mesh);
+    }
+    out
+}
+/// Разложить детали 3MF: группы касающихся (общая вершина по ключу 0.001)
+/// — в каждой самая крупная (больше треугольников, при равенстве первая)
+/// идёт в главное тело, остальные — отдельными деталями. Не касающиеся
+/// никого — в главное тело, как раньше
+pub fn split_parts(parts: &[(String, Vec<f32>)]) -> (Vec<f32>, Vec<SideObj>) {
+    let q = |x: f32| (js_round(x as f64 * 1000.0) / 1000.0) as f32;
+    let n = parts.len();
+    let mut parent: Vec<usize> = (0..n).collect();
+    fn find(p: &mut [usize], mut i: usize) -> usize {
+        while p[i] != i {
+            p[i] = p[p[i]];
+            i = p[i];
+        }
+        i
+    }
+    let mut owner: std::collections::HashMap<(i64, i64, i64), usize> = std::collections::HashMap::new();
+    for (i, (_, m)) in parts.iter().enumerate() {
+        for v in m.chunks_exact(3) {
+            let k = zc_core::key_of(q(v[0]) as f64, q(v[1]) as f64, q(v[2]) as f64);
+            match owner.get(&k) {
+                None => {
+                    owner.insert(k, i);
+                }
+                Some(&j) => {
+                    let (a, b) = (find(&mut parent, j), find(&mut parent, i));
+                    if a != b {
+                        parent[a.max(b)] = a.min(b);
+                    }
+                }
+            }
+        }
+    }
+    let root: Vec<usize> = (0..n).map(|i| find(&mut parent, i)).collect();
+    let mut main_of: std::collections::HashMap<usize, usize> = std::collections::HashMap::new();
+    for i in 0..n {
+        let e = main_of.entry(root[i]).or_insert(i);
+        if parts[i].1.len() > parts[*e].1.len() {
+            *e = i;
+        }
+    }
+    let (mut main, mut objs) = (Vec::new(), Vec::new());
+    for (i, (name, m)) in parts.iter().enumerate() {
+        if main_of[&root[i]] == i {
+            main.extend_from_slice(m);
+        } else {
+            let name = if name.is_empty() { format!("object {}", i + 1) } else { name.clone() };
+            objs.push(SideObj { name, mesh: m.iter().map(|&x| q(x)).collect(), f: 1.0 });
+        }
+    }
+    (main, objs)
+}
+/// деталь под точкой: ближайшая к точке не дальше 0.05 мм и ближе главного
+/// тела (буква-вкладка заподлицо со стенкой: на её лице стенки нет)
+fn object_at(d: &Doc, p: V3) -> Option<usize> {
+    let objs = objects_of(d);
+    let mut best: Option<(usize, f64)> = None;
+    for (i, o) in objs.iter().enumerate() {
+        let (t, dist) = crate::export::nearest_tri(&o.mesh, p);
+        if t.is_some() && dist <= 0.05 && best.map_or(true, |(_, b)| dist < b) {
+            best = Some((i, dist));
+        }
+    }
+    let (i, dist) = best?;
+    let (_, dm) = crate::export::nearest_tri(&d.mesh, p);
+    if dm < dist { None } else { Some(i) }
 }
 
 fn no_pattern(_a: &Json) -> Result<(), String> {
@@ -942,6 +1065,7 @@ fn restore_snap(d: &mut Doc, s: Snap) {
     d.paints = s.paints;
     d.set("surfs", s.surfs);
     d.hist = s.hist;
+    d.set("objects", s.objects);
 }
 /// Команды, после которых тело обязано остаться целым (см. `exec` ниже):
 /// открытых и немногообразных рёбер не больше, чем было. Загибы считаются
@@ -1423,7 +1547,7 @@ fn move_paints_surfs(d: &Doc, pos: &[f32], body: &[usize], in_body: &[bool], mat
             if mine {
                 for m in targets {
                     let f = j.get("f").cloned().unwrap_or(Json::Null);
-                    new_paints.push(Json::obj(vec![("p", pt(crate::xform::apply(m, pp))), ("n", pt(crate::xform::normal_dir(m, nn))), ("f", f)]));
+                    new_paints.push(p.json(pt(crate::xform::apply(m, pp)), pt(crate::xform::normal_dir(m, nn)), f));
                 }
             }
         }
@@ -1629,7 +1753,9 @@ fn lay_flat(d: &mut Doc, a: &Json) -> Result<Json, String> {
     let q = crate::solids::quat_between(n, [0.0, 0.0, -1.0]);
     let m = crate::xform::about(c, &crate::xform::rotation_quat(q[0], q[1], q[2], q[3]));
     let mut min_z = f64::INFINITY;
-    for v in d.mesh.chunks_exact(3) {
+    // детали лежат на столе вместе с телом: низ — по всем
+    let mut objs = objects_of(d);
+    for v in d.mesh.chunks_exact(3).chain(objs.iter().flat_map(|o| o.mesh.chunks_exact(3))) {
         let z = crate::xform::apply(&m, [v[0] as f64, v[1] as f64, v[2] as f64])[2];
         min_z = if min_z.is_nan() || z.is_nan() { f64::NAN } else if z < min_z { z } else { min_z };
     }
@@ -1647,6 +1773,12 @@ fn lay_flat(d: &mut Doc, a: &Json) -> Result<Json, String> {
     };
     d.push_undo(snap);
     d.mesh = out;
+    if !objs.is_empty() {
+        for o in objs.iter_mut() {
+            o.mesh = o.mesh.chunks_exact(3).flat_map(|v| { let q = crate::xform::apply(&m, [v[0] as f64, v[1] as f64, v[2] as f64]); [q[0] as f32, q[1] as f32, q[2] as f32] }).collect();
+        }
+        d.set("objects", objects_json(&objs));
+    }
     d.hard = tr(&d.hard);
     d.guides = tr(&d.guides);
     if let Json::Arr(items) = &d.anchors {
@@ -2716,7 +2848,8 @@ fn add_text(d: &mut Doc, a: &Json) -> Result<Json, String> {
     let h0 = num(a.get("height"));
     let h = 3f64.max(if h0 == 0.0 || h0.is_nan() { 10.0 } else { h0 });
     let d0 = num(a.get("depth"));
-    let dep = js_round((if d0.is_nan() { 0.0 } else { d0 }) / 0.1) * 0.1;
+    // глубина — до 0.01 мм (было 0.1: вкладка 0.84 становилась 0.8)
+    let dep = js_round((if d0.is_nan() { 0.0 } else { d0 }) / 0.01) * 0.01;
     let has = |k: &str| !matches!(a.get(k), None | Some(Json::Null));
     if has("wrap") && truthy(a.get("project")) {
         return Err("give wrap or project, not both".into());
@@ -4285,6 +4418,13 @@ fn bend_line(d: &mut Doc, a: &Json) -> Result<Json, String> {
     Ok(Json::obj(res))
 }
 
+/// 3MF модели: главное тело с покраской и отдельные детали своими объектами
+fn write_3mf(d: &Doc, proj: &str, st: Option<&[u8]>) -> Vec<u8> {
+    let objs = objects_of(d);
+    let side: Vec<(&str, &[f32], u8)> = objs.iter().map(|o| (o.name.as_str(), o.mesh.as_slice(), o.f as u8)).collect();
+    crate::threemf::write_with(&d.mesh, Some(proj.as_bytes()), st, &side)
+}
+
 fn undo(d: &mut Doc) -> Result<Json, String> {
     let s = d.undo.pop().ok_or("nothing to undo")?;
     d.mesh = s.mesh;
@@ -4295,6 +4435,7 @@ fn undo(d: &mut Doc) -> Result<Json, String> {
     d.paints = s.paints;
     d.set("surfs", s.surfs);
     d.hist = s.hist;
+    d.set("objects", s.objects);
     Ok(Json::obj(summary(d)))
 }
 
@@ -4718,7 +4859,14 @@ fn paints_info(d: &Doc) -> (Json, Vec<u8>) {
     let info = list
         .iter()
         .zip(lost.iter())
-        .map(|(pt, &l)| Json::obj(vec![("point", pt.p.clone()), ("normal", pt.n.clone()), ("filament", Json::Num(pt.f)), ("lost", Json::Bool(l))]))
+        .map(|(pt, &l)| {
+            let mut kv = vec![("point", pt.p.clone()), ("normal", pt.n.clone()), ("filament", Json::Num(pt.f))];
+            if pt.b {
+                kv.push(("body", Json::Bool(true)));
+            }
+            kv.push(("lost", Json::Bool(l)));
+            Json::obj(kv)
+        })
         .collect();
     (Json::Arr(info), st)
 }
@@ -4731,9 +4879,11 @@ fn paint_states(d: &Doc) -> Option<Vec<u8>> {
     Some(paints_info(d).1)
 }
 
-/// paint_face: то же, что Shift+1…8 по выбранным граням
+/// paint_face: то же, что Shift+1…8 по выбранным граням; body: true —
+/// Ctrl+Shift+1…8, всё тело под точкой
 fn paint_face(d: &mut Doc, a: &Json) -> Result<Json, String> {
     let f = js_round(num(a.get("filament")));
+    let body = truthy(a.get("body"));
     let single;
     let list: &[Json] = match a.get("faces") {
         Some(Json::Arr(l)) => l,
@@ -4747,10 +4897,22 @@ fn paint_face(d: &mut Doc, a: &Json) -> Result<Json, String> {
         return Err("give point (and normal) or faces".into());
     }
     let mut faces: Vec<(V3, V3)> = Vec::new();
+    // точки на отдельных деталях: деталь красится целиком (только body: true)
+    let mut on_obj: Vec<(usize, usize)> = Vec::new(); // (номер в faces-ответе, деталь)
     for (i, fc) in list.iter().enumerate() {
         let empty = Json::obj(vec![]);
         let fc = if matches!(fc, Json::Obj(_)) { fc } else { &empty };
         let p = v3_arg(fc, "point").map_err(|_| format!("faces[{i}].point must be [x, y, z] in mm"))?;
+        if let Some(k) = object_at(d, p) {
+            if !body {
+                return Err(format!("faces[{i}].point is on the separate part \"{}\" — paint it whole with body: true", objects_of(d)[k].name));
+            }
+            if !(f >= 1.0 && f <= 8.0) {
+                return Err("filament must be 1…8".into());
+            }
+            on_obj.push((i, k));
+            continue;
+        }
         let mut n = if truthy(fc.get("normal")) {
             Some(crate::solids::normalize(v3_arg(fc, "normal").map_err(|_| format!("faces[{i}].normal must be [x, y, z] in mm"))?))
         } else {
@@ -4768,9 +4930,29 @@ fn paint_face(d: &mut Doc, a: &Json) -> Result<Json, String> {
         let hard = hard_vec(d);
         let ctx = crate::paint::Ctx::new(&d.mesh, &gs, d.get("surfs"), &hard);
         let mut list = crate::paint::Paint::list(&d.paints);
-        let r = crate::paint::paint_faces(&ctx, &mut list, &faces, f)?;
+        let r = if faces.is_empty() { Vec::new() } else { crate::paint::paint_faces(&ctx, &mut list, &faces, f, body)? };
         d.paints = crate::paint::Paint::to_json(&list);
         r
+    };
+    // ответ по порядку точек: деталь — {filament, triangles, part}
+    let res = if on_obj.is_empty() {
+        res
+    } else {
+        let mut objs = objects_of(d);
+        let mut it = res.into_iter();
+        let mut out = Vec::new();
+        for i in 0..list.len() {
+            match on_obj.iter().find(|(j, _)| *j == i) {
+                Some(&(_, k)) => {
+                    objs[k].f = f;
+                    out.push(Json::obj(vec![("filament", Json::Num(f)), ("triangles", Json::Num((objs[k].mesh.len() / 9) as f64)),
+                                            ("part", Json::Str(objs[k].name.clone()))]));
+                }
+                None => out.extend(it.next()),
+            }
+        }
+        d.set("objects", objects_json(&objs));
+        out
     };
     d.push_undo(snap);
     let (paints, _) = paints_info(d);
@@ -4939,6 +5121,13 @@ fn load_project(d: &mut Doc, p: &Json, name: &str) -> Result<(), String> {
     d.set("curveSeq", Json::Num(js_max(std::iter::once(cs0).chain(curves).chain(std::iter::once(0.0)))));
     d.sketches = or_arr(p.get("sketches"));
     d.set("parts", norm_named(p.get("parts")));
+    // отдельные детали проекта: {name, mesh, f}
+    let objs: Vec<SideObj> = list_of(p.get("objects")).iter().map(|x| SideObj {
+        name: x.get("name").and_then(Json::as_str).unwrap_or("").to_string(),
+        mesh: x.get("mesh").and_then(Json::as_str).map(b64_f32).unwrap_or_default(),
+        f: { let f = int32(num(x.get("f"))); if (1.0..=8.0).contains(&f) { f } else { 1.0 } },
+    }).filter(|o| !o.mesh.is_empty() && o.mesh.len() % 9 == 0).collect();
+    d.set("objects", objects_json(&objs));
     d.set("hotspots", norm_named(p.get("hotspots")));
     d.set("trace", p.get("trace").cloned().unwrap_or(Json::Null));
     let ms: Vec<Json> = list_of(p.get("measures"))
@@ -4951,8 +5140,15 @@ fn load_project(d: &mut Doc, p: &Json, name: &str) -> Result<(), String> {
     d.paints = Json::Arr(list_of(p.get("paints"))
         .iter()
         .map(|pt| (pt, int32(num(pt.get("f")))))
-        .filter(|&(_, f)| (2.0..=8.0).contains(&f))
-        .map(|(pt, f)| Json::obj(vec![("p", pt.get("p").cloned().unwrap_or(Json::Null)), ("n", pt.get("n").cloned().unwrap_or(Json::Null)), ("f", Json::Num(f))]))
+        // 1 — только поверх краски тела (грань вернули основному)
+        .filter(|&(_, f)| (1.0..=8.0).contains(&f))
+        .map(|(pt, f)| {
+            let mut kv = vec![("p", pt.get("p").cloned().unwrap_or(Json::Null)), ("n", pt.get("n").cloned().unwrap_or(Json::Null)), ("f", Json::Num(f))];
+            if matches!(pt.get("b"), Some(Json::Bool(true))) {
+                kv.push(("b", Json::Bool(true)));
+            }
+            Json::obj(kv)
+        })
         .collect());
     d.set("surfs", match p.get("surfs") {
         Some(Json::Arr(l)) => Json::Arr(l.clone()),
@@ -5043,7 +5239,13 @@ fn project_matches(p: &Json, tris: &[f32]) -> bool {
         return false;
     }
     let Some(m) = p.get("mesh").and_then(Json::as_str).filter(|s| !s.is_empty()) else { return false };
-    let pm = b64_f32(m);
+    // сетка 3MF — главное тело и отдельные детали подряд
+    let mut pm = b64_f32(m);
+    if let Some(Json::Arr(objs)) = p.get("objects") {
+        for o in objs {
+            pm.extend(o.get("mesh").and_then(Json::as_str).map(b64_f32).unwrap_or_default());
+        }
+    }
     let bbox = |a: &[f32]| {
         let (mut lo, mut hi) = ([f64::INFINITY; 3], [f64::NEG_INFINITY; 3]);
         for v in a.chunks_exact(3) {
@@ -5080,7 +5282,8 @@ fn open_project(d: &mut Doc, a: &Json) -> Result<Json, String> {
 /// import_3mf: свой 3MF с той же сеткой — проект целиком, чужой — только сетка
 fn import_3mf(d: &mut Doc, a: &Json) -> Result<Json, String> {
     let (bytes, name, _) = crate::agent::read_file(a, "import_3mf")?;
-    let tris = crate::threemf::read(&bytes)?;
+    let parts = crate::threemf::read_parts(&bytes)?;
+    let tris: Vec<f32> = parts.iter().flat_map(|(_, m)| m.iter().copied()).collect();
     let project = crate::threemf::read_project(&bytes).and_then(|t| Json::parse(&t));
     let opened = match project.filter(|p| project_matches(p, &tris)) {
         Some(p) => {
@@ -5088,7 +5291,12 @@ fn import_3mf(d: &mut Doc, a: &Json) -> Result<Json, String> {
             "project"
         }
         None => {
-            import_mesh(d, &tris, &name)?;
+            // касающиеся объекты — отдельными деталями, без сварки с телом
+            let (main, objs) = split_parts(&parts);
+            import_mesh(d, &main, &name)?;
+            if !objs.is_empty() {
+                d.set("objects", objects_json(&objs));
+            }
             "mesh"
         }
     };
@@ -5235,7 +5443,7 @@ fn exec(d: &mut Doc, name: &str, args: &Json) -> Result<Json, String> {
             Ok(Json::obj(vec![("paints", paints), ("filament_colors", Json::Arr(crate::paint::FILAMENTS.iter().map(|c| Json::str(c)).collect()))]))
         }
         "export_stl" => {
-            let b = stl_bytes(&d.mesh);
+            let b = stl_bytes(&all_tris(d));
             let name = if truthy(args.get("name")) { str_arg(args, "name").unwrap_or_default() } else { d.name.clone() };
             let mut out = vec![("stl_base64", Json::Str(base64_encode(&b))), ("name", Json::Str(name)), ("bytes", Json::Num(b.len() as f64))];
             out.extend(summary(d));
@@ -5244,7 +5452,7 @@ fn exec(d: &mut Doc, name: &str, args: &Json) -> Result<Json, String> {
         "export_3mf" => {
             let proj = d.project().dump();
             let st = paint_states(d);
-            let b = crate::threemf::write(&d.mesh, Some(proj.as_bytes()), st.as_deref());
+            let b = write_3mf(d, &proj, st.as_deref());
             Ok(file_result(d, args, &b, "3mf", vec![("project_inside", Json::Bool(true))]))
         }
         "save_file" => {
@@ -5252,11 +5460,11 @@ fn exec(d: &mut Doc, name: &str, args: &Json) -> Result<Json, String> {
             let fmt = fmt.strip_prefix('.').unwrap_or(&fmt).to_string();
             match fmt.as_str() {
                 "zcad" => Ok(file_result(d, args, d.project().dump().as_bytes(), "zcad", vec![])),
-                "stl" => Ok(file_result(d, args, &stl_bytes(&d.mesh), "stl", vec![])),
+                "stl" => Ok(file_result(d, args, &stl_bytes(&all_tris(d)), "stl", vec![])),
                 "3mf" => {
                     let proj = d.project().dump();
                     let st = paint_states(d);
-                    Ok(file_result(d, args, &crate::threemf::write(&d.mesh, Some(proj.as_bytes()), st.as_deref()), "3mf", vec![]))
+                    Ok(file_result(d, args, &write_3mf(d, &proj, st.as_deref()), "3mf", vec![]))
                 }
                 "glb" => glb_bytes(d).map(|b| file_result(d, args, &b, "glb", vec![])),
                 "obj" => Ok(file_result(d, args, crate::export::obj(&d.mesh, &d.name, crate::BUILD).as_bytes(), "obj", vec![])),
@@ -5605,6 +5813,67 @@ mod tests {
         let r = paint_face(&mut d, &Json::parse(r#"{"point":[30,15,20],"normal":[1,0,0],"filament":3}"#).unwrap()).unwrap();
         let Some(Json::Arr(fc)) = r.get("faces") else { panic!() };
         assert_eq!(fc[0].get("triangles").and_then(Json::as_f64), Some(80.0));
+    }
+
+    #[test]
+    fn paint_whole_body() {
+        // два куба: body: true красит всё тело под точкой, второе не трогает
+        let mut d = Doc::empty(0);
+        new_shape(&mut d, &Json::parse(r#"{"shape":"cube","size":20}"#).unwrap()).unwrap();
+        exec(&mut d, "transform_body", &Json::parse(r#"{"move":[40,0,0],"copies":1}"#).unwrap()).unwrap();
+        let n = d.mesh.len() / 9;
+        let r = paint_face(&mut d, &Json::parse(r#"{"point":[50,10,20],"normal":[0,0,1],"filament":4,"body":true}"#).unwrap()).unwrap();
+        let Some(Json::Arr(fc)) = r.get("faces") else { panic!() };
+        assert_eq!(fc[0].get("triangles").and_then(Json::as_f64), Some((n / 2) as f64));
+        let Some(Json::Arr(ps)) = r.get("paints") else { panic!() };
+        assert_eq!(ps[0].get("body").and_then(Json::as_bool), Some(true));
+        assert_eq!(d.paints.dump().contains("\"b\":true"), true);
+        let st = paint_states(&d).unwrap();
+        assert_eq!(st.iter().filter(|&&f| f == 4).count(), n / 2);
+        // грань поверх тела — поздняя краска сверху, тело остаётся
+        paint_face(&mut d, &Json::parse(r#"{"point":[50,10,20],"normal":[0,0,1],"filament":2}"#).unwrap()).unwrap();
+        let st = paint_states(&d).unwrap();
+        assert_eq!((st.iter().filter(|&&f| f == 4).count(), st.iter().filter(|&&f| f == 2).count()), (n / 2 - 2, 2));
+        // Shift+1 по грани тела — грань возвращается основному
+        paint_face(&mut d, &Json::parse(r#"{"point":[50,10,0],"normal":[0,0,-1],"filament":1}"#).unwrap()).unwrap();
+        let st = paint_states(&d).unwrap();
+        assert_eq!((st.iter().filter(|&&f| f == 4).count(), Doc::len_of(&d.paints)), (n / 2 - 4, 3));
+        // а на неокрашенной грани филамент 1 ничего не пишет
+        paint_face(&mut d, &Json::parse(r#"{"point":[10,10,20],"normal":[0,0,1],"filament":1}"#).unwrap()).unwrap();
+        assert_eq!(Doc::len_of(&d.paints), 3);
+        // снять тело — снимается и грань на нём
+        paint_face(&mut d, &Json::parse(r#"{"point":[50,10,0],"normal":[0,0,-1],"filament":1,"body":true}"#).unwrap()).unwrap();
+        assert_eq!(Doc::len_of(&d.paints), 0);
+    }
+
+    #[test]
+    fn touching_parts_stay_apart() {
+        // два треугольника с общей вершиной и один отдельно: в группе
+        // касающихся крупный — в тело, меньший — деталь; отдельный — в тело
+        let t = |x: f32, n: usize| -> Vec<f32> { (0..n).flat_map(|i| vec![x, i as f32, 0., x + 1., i as f32, 0., x, i as f32 + 1., 0.]).collect() };
+        let parts = vec![("a".to_string(), t(0., 1)), ("b".to_string(), t(1., 2)), ("".to_string(), t(9., 1))];
+        let (main, objs) = split_parts(&parts);
+        assert_eq!(main.len(), 27);
+        assert_eq!(objs.len(), 1);
+        assert_eq!(objs[0].name, "a");
+        let parts = vec![("a".to_string(), t(0., 1)), ("".to_string(), t(1., 1))];
+        let (_, objs) = split_parts(&parts);
+        assert_eq!(objs[0].name, "object 2"); // равные — в тело первая
+    }
+
+    #[test]
+    fn text_depth_to_hundredths() {
+        // глубина 0.84 не округляется до 0.8
+        let mut d = Doc::empty(0);
+        new_shape(&mut d, &Json::parse(r#"{"shape":"cube","size":40}"#).unwrap()).unwrap();
+        let v0 = mesh_volume(&d.mesh);
+        exec(&mut d, "add_text", &Json::parse(r#"{"text":"I","center":[20,20,40],"normal":[0,0,1],"height":10,"depth":-0.84}"#).unwrap()).unwrap();
+        let dv = v0 - mesh_volume(&d.mesh);
+        let mut d2 = Doc::empty(0);
+        new_shape(&mut d2, &Json::parse(r#"{"shape":"cube","size":40}"#).unwrap()).unwrap();
+        exec(&mut d2, "add_text", &Json::parse(r#"{"text":"I","center":[20,20,40],"normal":[0,0,1],"height":10,"depth":-1}"#).unwrap()).unwrap();
+        let dv1 = v0 - mesh_volume(&d2.mesh);
+        assert!((dv / dv1 - 0.84).abs() < 1e-3, "{dv} vs {dv1}");
     }
 
     #[test]

@@ -457,6 +457,15 @@ impl<'a> Ctx<'a> {
     pub fn region_at(&self, t: usize) -> Vec<usize> {
         self.curved_region_at(t).unwrap_or_else(|| crate::face::face_patch_at(self.pos, self.guides, t).tris)
     }
+
+    /// paintRegionAt(t, true): всё тело под t — связная часть сетки
+    /// (общие вершины, как у transform_body); comp — bodyComponents, считается
+    /// один раз на всю покраску
+    pub fn body_region(&self, comp: &mut Option<Vec<usize>>, t: usize) -> Vec<usize> {
+        let c = comp.get_or_insert_with(|| crate::xform::body_components(self.pos));
+        let r = c[t];
+        (0..c.len()).filter(|&u| c[u] == r).collect()
+    }
 }
 
 /// paintFaceAt: грань краски по точке и нормали; грань сдвинули — лучом вдоль нормали
@@ -476,24 +485,34 @@ pub fn face_of(pos: &[f32], probe: &mut Option<crate::face::Probe>, p: V3, n: V3
     None
 }
 
-/// краска проекта: {p, n, f}
+/// краска проекта: {p, n, f} — грань; {p, n, f, b: true} — всё тело
 pub struct Paint {
     pub p: Json,
     pub n: Json,
     pub f: f64,
+    pub b: bool,
 }
 impl Paint {
     pub fn list(j: &Json) -> Vec<Paint> {
         match j {
             Json::Arr(l) => l
                 .iter()
-                .map(|x| Paint { p: x.get("p").cloned().unwrap_or(Json::Null), n: x.get("n").cloned().unwrap_or(Json::Null), f: num(x.get("f")) })
+                .map(|x| Paint { p: x.get("p").cloned().unwrap_or(Json::Null), n: x.get("n").cloned().unwrap_or(Json::Null), f: num(x.get("f")),
+                                 b: matches!(x.get("b"), Some(Json::Bool(true))) })
                 .collect(),
             _ => Vec::new(),
         }
     }
     pub fn to_json(list: &[Paint]) -> Json {
-        Json::Arr(list.iter().map(|x| Json::obj(vec![("p", x.p.clone()), ("n", x.n.clone()), ("f", Json::Num(x.f))])).collect())
+        Json::Arr(list.iter().map(|x| x.json(x.p.clone(), x.n.clone(), Json::Num(x.f))).collect())
+    }
+    /// {p, n, f} и b: true у краски тела (у грани ключа нет — старые проекты те же)
+    pub fn json(&self, p: Json, n: Json, f: Json) -> Json {
+        let mut kv = vec![("p", p), ("n", n), ("f", f)];
+        if self.b {
+            kv.push(("b", Json::Bool(true)));
+        }
+        Json::obj(kv)
     }
     pub fn pn(&self) -> (V3, V3) {
         (v3n(Some(&self.p)), v3n(Some(&self.n)))
@@ -506,6 +525,7 @@ pub fn resolve(ctx: &Ctx, paints: &[Paint]) -> (Vec<u8>, Vec<bool>) {
     let mut out = vec![0u8; ctx.pos.len() / 9];
     let mut lost = Vec::with_capacity(paints.len());
     let mut probe = None;
+    let mut comp = None;
     for pt in paints {
         let (p, n) = pt.pn();
         match face_of(ctx.pos, &mut probe, p, n) {
@@ -513,7 +533,7 @@ pub fn resolve(ctx: &Ctx, paints: &[Paint]) -> (Vec<u8>, Vec<bool>) {
                 lost.push(false);
                 // out[u] = pt.f (Uint8Array: по модулю 256)
                 let f = if pt.f.is_finite() { (pt.f.trunc().rem_euclid(256.0)) as u8 } else { 0 };
-                for u in ctx.region_at(t) {
+                for u in if pt.b { ctx.body_region(&mut comp, t) } else { ctx.region_at(t) } {
                     out[u] = f;
                 }
             }
@@ -523,9 +543,10 @@ pub fn resolve(ctx: &Ctx, paints: &[Paint]) -> (Vec<u8>, Vec<bool>) {
     (out, lost)
 }
 
-/// paintFaces(faces, f): покрасить грани [(точка, нормаль)] филаментом f
-/// (1 — снять). Ответ — по каждой грани {filament, triangles} или {lost}
-pub fn paint_faces(ctx: &Ctx, paints: &mut Vec<Paint>, faces: &[(V3, V3)], f: f64) -> Result<Vec<Json>, String> {
+/// paintFaces(faces, f, body): покрасить грани [(точка, нормаль)] филаментом f
+/// (1 — снять); body — каждое тело под точкой целиком. Ответ — по каждой
+/// грани {filament, triangles} или {lost}
+pub fn paint_faces(ctx: &Ctx, paints: &mut Vec<Paint>, faces: &[(V3, V3)], f: f64, body: bool) -> Result<Vec<Json>, String> {
     if !(f >= 1.0 && f <= 8.0) {
         return Err("filament must be 1…8".into());
     }
@@ -534,12 +555,13 @@ pub fn paint_faces(ctx: &Ctx, paints: &mut Vec<Paint>, faces: &[(V3, V3)], f: f6
     // сетка в цикле не меняется: треугольник каждой краски ищется один раз
     // (как в paintFaces; иначе 262 грани plate — 34 тысячи поисков)
     let mut at: Vec<Option<Option<usize>>> = vec![None; paints.len()];
+    let mut comp = None;
     for &(p, n) in faces {
         let Some(t) = crate::solids::face_at(ctx.pos, p, Some(normalize(n))) else {
             res.push(Json::obj(vec![("lost", Json::Bool(true))]));
             continue;
         };
-        let set: HashSet<usize> = ctx.region_at(t).into_iter().collect();
+        let set: HashSet<usize> = if body { ctx.body_region(&mut comp, t) } else { ctx.region_at(t) }.into_iter().collect();
         let mut keep_at = Vec::with_capacity(at.len());
         let mut i = 0;
         paints.retain(|pt| {
@@ -548,16 +570,26 @@ pub fn paint_faces(ctx: &Ctx, paints: &mut Vec<Paint>, faces: &[(V3, V3)], f: f6
                 face_of(ctx.pos, &mut probe, pp, pn)
             });
             i += 1;
-            let keep = !matches!(u, Some(u) if set.contains(&u));
+            // грань краску тела не снимает — она ляжет сверху (поздняя
+            // краска сверху); тело снимает всё, что на нём
+            let keep = (pt.b && !body) || !matches!(u, Some(u) if set.contains(&u));
             if keep {
                 keep_at.push(Some(u));
             }
             keep
         });
         at = keep_at;
-        if f > 1.0 {
+        // филамент 1 на грани покрашенного тела — не «снять», а вернуть
+        // грани основной: краска 1 поверх краски тела
+        let under_body = f == 1.0 && !body && paints.iter().zip(at.iter()).any(|(pt, u)| {
+            pt.b && matches!(u, Some(Some(u)) if {
+                let c = comp.get_or_insert_with(|| crate::xform::body_components(ctx.pos));
+                c[*u] == c[t]
+            })
+        });
+        if f > 1.0 || under_body {
             let a = |v: V3| Json::Arr(v.iter().map(|&x| Json::Num(x)).collect());
-            paints.push(Paint { p: a(p), n: a(n), f });
+            paints.push(Paint { p: a(p), n: a(n), f, b: body });
             at.push(None);
         }
         res.push(Json::obj(vec![("filament", Json::Num(f)), ("triangles", Json::Num(set.len() as f64))]));

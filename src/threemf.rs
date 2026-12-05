@@ -244,7 +244,7 @@ fn det(m: &M34) -> f64 {
 
 enum Obj {
     Skip,
-    Mesh(Vec<[f64; 3]>, Vec<[usize; 3]>),
+    Mesh(Vec<[f64; 3]>, Vec<[usize; 3]>, String), // вершины, треугольники, имя
     Comps(Vec<(String, Option<String>, M34)>), // objectid, path, transform
 }
 
@@ -257,6 +257,7 @@ struct Model {
 fn parse_model(xml: &str) -> Result<Model, String> {
     let mut m = Model { unit: "millimeter".into(), objs: HashMap::new(), items: Vec::new() };
     let mut cur: Option<(String, Obj)> = None;
+    let mut cur_name = String::new();
     let num = |t: &Tag, k: &str| -> f64 { t.attr(k).and_then(|s| s.trim().parse().ok()).unwrap_or(f64::NAN) };
     for t in tags(xml)? {
         match (t.name.as_str(), t.close) {
@@ -267,6 +268,7 @@ fn parse_model(xml: &str) -> Result<Model, String> {
             }
             ("object", false) => {
                 let id = t.attr("id").unwrap_or("").to_string();
+                cur_name = t.attr("name").unwrap_or("").to_string();
                 let skip = matches!(t.attr("type"), Some("support" | "other"));
                 cur = Some((id, if skip { Obj::Skip } else { Obj::Comps(Vec::new()) }));
             }
@@ -277,16 +279,16 @@ fn parse_model(xml: &str) -> Result<Model, String> {
             }
             ("mesh", false) => {
                 if let Some((_, o @ Obj::Comps(_))) = cur.as_mut() {
-                    *o = Obj::Mesh(Vec::new(), Vec::new());
+                    *o = Obj::Mesh(Vec::new(), Vec::new(), cur_name.clone());
                 }
             }
             ("vertex", false) => {
-                if let Some((_, Obj::Mesh(vs, _))) = cur.as_mut() {
+                if let Some((_, Obj::Mesh(vs, _, _))) = cur.as_mut() {
                     vs.push([num(&t, "x"), num(&t, "y"), num(&t, "z")]);
                 }
             }
             ("triangle", false) => {
-                if let Some((_, Obj::Mesh(_, ts))) = cur.as_mut() {
+                if let Some((_, Obj::Mesh(_, ts, _))) = cur.as_mut() {
                     let g = |k: &str| t.attr(k).and_then(|s| s.trim().parse::<usize>().ok()).unwrap_or(usize::MAX);
                     ts.push([g("v1"), g("v2"), g("v3")]);
                 }
@@ -312,8 +314,14 @@ pub fn read_project(buf: &[u8]) -> Option<String> {
     zip_read(buf, e).ok().map(|b| String::from_utf8_lossy(&b).into_owned())
 }
 
-/// Сетка из 3MF (треугольники по 9 чисел, мм).
+/// Сетка из 3MF (треугольники по 9 чисел, мм): все детали подряд.
 pub fn read(buf: &[u8]) -> Result<Vec<f32>, String> {
+    Ok(read_parts(buf)?.into_iter().flat_map(|(_, m)| m).collect())
+}
+
+/// Детали 3MF по порядку сборки: каждая сеточная деталь (объект с mesh,
+/// в том числе внутри components) — своё имя и свои треугольники, мм
+pub fn read_parts(buf: &[u8]) -> Result<Vec<(String, Vec<f32>)>, String> {
     let zip = zip_entries(buf)?;
     let text = |path: &str| -> Result<Option<String>, String> {
         match zip.get(&path.trim_start_matches('/').to_lowercase()) {
@@ -351,7 +359,7 @@ pub fn read(buf: &[u8]) -> Result<Vec<f32>, String> {
         "meter" => 1000.0,
         u => return Err(format!("unknown unit {u}")),
     };
-    let mut out: Vec<f32> = Vec::new();
+    let mut parts: Vec<(String, Vec<f32>)> = Vec::new();
     // обход: (часть пакета, объект, матрица, глубина)
     let items = models[&top].items.clone();
     let mut stack: Vec<(String, String, M34, usize)> =
@@ -364,7 +372,8 @@ pub fn read(buf: &[u8]) -> Result<Vec<f32>, String> {
         let obj = models[&key].objs.get(&id).ok_or(format!("object {id} is missing"))?;
         match obj {
             Obj::Skip => {}
-            Obj::Mesh(vs, ts) => {
+            Obj::Mesh(vs, ts, name) => {
+                let mut out: Vec<f32> = Vec::with_capacity(ts.len() * 9);
                 let flip = det(&m) < 0.0; // зеркальный сдвиг выворачивает обход
                 let tv: Vec<[f64; 3]> = vs
                     .iter()
@@ -380,6 +389,9 @@ pub fn read(buf: &[u8]) -> Result<Vec<f32>, String> {
                         out.extend_from_slice(&[p[0] as f32, p[1] as f32, p[2] as f32]);
                     }
                 }
+                if !out.is_empty() {
+                    parts.push((name.clone(), out));
+                }
             }
             Obj::Comps(cs) => {
                 for (cid, cp, ct) in cs.iter().rev() {
@@ -388,10 +400,10 @@ pub fn read(buf: &[u8]) -> Result<Vec<f32>, String> {
             }
         }
     }
-    if out.is_empty() {
+    if parts.is_empty() {
         return Err("no triangles in the 3MF".into());
     }
-    Ok(out)
+    Ok(parts)
 }
 
 /// toFixed(4) из JS
@@ -405,6 +417,22 @@ fn fixed4(x: f32) -> String {
 /// paint — филамент каждого треугольника (paintResolve); с проектом внутри
 /// модель объявляет пространство имён slic3rpe, как build3MF вкладки
 pub fn write(pos: &[f32], project: Option<&[u8]>, paint: Option<&[u8]>) -> Vec<u8> {
+    write_with(pos, project, paint, &[])
+}
+
+/// paintCode: s < 3 — полубайт s<<2, s ≥ 3 — «C» и (s−3)
+fn paint_attr(f: u8) -> String {
+    if f > 1 {
+        let c = if f < 3 { format!("{:X}", (f as u32) << 2) } else { format!("{:X}C", f - 3) };
+        format!(" paint_color=\"{c}\" slic3rpe:mmu_segmentation=\"{c}\"")
+    } else {
+        String::new()
+    }
+}
+
+/// сетка объекта <mesh>…</mesh> (вершины без дублей по ключу 0.001 мм, как
+/// indexedMesh); f — филамент треугольника по его исходному номеру
+fn mesh_xml(xml: &mut String, pos: &[f32], f: &dyn Fn(usize) -> u8) {
     let mut map: HashMap<(i64, i64, i64), usize> = HashMap::new();
     let mut verts: Vec<[f32; 3]> = Vec::new();
     let mut tris: Vec<[usize; 3]> = Vec::new();
@@ -424,6 +452,26 @@ pub fn write(pos: &[f32], project: Option<&[u8]>, paint: Option<&[u8]>) -> Vec<u
             src.push(ti);
         }
     }
+    *xml += "<mesh><vertices>\n";
+    for v in &verts {
+        *xml += &format!("<vertex x=\"{}\" y=\"{}\" z=\"{}\"/>\n", fixed4(v[0]), fixed4(v[1]), fixed4(v[2]));
+    }
+    *xml += "</vertices><triangles>\n";
+    for (k, t) in tris.iter().enumerate() {
+        *xml += &format!("<triangle v1=\"{}\" v2=\"{}\" v3=\"{}\"{}/>\n", t[0], t[1], t[2], paint_attr(f(src[k])));
+    }
+    *xml += "</triangles></mesh>";
+}
+
+/// XML-экранирование значения атрибута
+fn xml_attr(s: &str) -> String {
+    s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;")
+}
+
+/// 3MF с отдельными деталями: главное тело — объект 1 (ровно как write),
+/// каждая деталь — свой объект со своим именем и филаментом (им окрашены все
+/// её треугольники) и своим пунктом сборки: слайсер видит детали
+pub fn write_with(pos: &[f32], project: Option<&[u8]>, paint: Option<&[u8]>, side: &[(&str, &[f32], u8)]) -> Vec<u8> {
     let mut xml = String::from(
         "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<model unit=\"millimeter\" xml:lang=\"en-US\" \
          xmlns=\"http://schemas.microsoft.com/3dmanufacturing/core/2015/02\"",
@@ -433,23 +481,19 @@ pub fn write(pos: &[f32], project: Option<&[u8]>, paint: Option<&[u8]>) -> Vec<u
     }
     xml += ">\n";
     xml += &format!("<metadata name=\"Application\">ZeroCAD {}</metadata>\n", crate::BUILD);
-    xml += "<resources><object id=\"1\" type=\"model\"><mesh><vertices>\n";
-    for v in &verts {
-        xml += &format!("<vertex x=\"{}\" y=\"{}\" z=\"{}\"/>\n", fixed4(v[0]), fixed4(v[1]), fixed4(v[2]));
+    xml += "<resources><object id=\"1\" type=\"model\">";
+    mesh_xml(&mut xml, pos, &|t| paint.map_or(0, |st| st[t]));
+    xml += "</object>";
+    for (i, (name, m, f)) in side.iter().enumerate() {
+        xml += &format!("\n<object id=\"{}\" name=\"{}\" type=\"model\">", i + 2, xml_attr(name));
+        mesh_xml(&mut xml, m, &|_| *f);
+        xml += "</object>";
     }
-    xml += "</vertices><triangles>\n";
-    for (k, t) in tris.iter().enumerate() {
-        // paintCode: s < 3 — полубайт s<<2, s ≥ 3 — «C» и (s−3), в обратном порядке
-        let f = paint.map_or(0, |st| st[src[k]]);
-        let pc = if f > 1 {
-            let c = if f < 3 { format!("{:X}", (f as u32) << 2) } else { format!("{:X}C", f - 3) };
-            format!(" paint_color=\"{c}\" slic3rpe:mmu_segmentation=\"{c}\"")
-        } else {
-            String::new()
-        };
-        xml += &format!("<triangle v1=\"{}\" v2=\"{}\" v3=\"{}\"{pc}/>\n", t[0], t[1], t[2]);
+    xml += "</resources>\n<build><item objectid=\"1\"/>";
+    for i in 0..side.len() {
+        xml += &format!("<item objectid=\"{}\"/>", i + 2);
     }
-    xml += "</triangles></mesh></object></resources>\n<build><item objectid=\"1\"/></build>\n</model>";
+    xml += "</build>\n</model>";
     let types = format!(
         "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\">\
 <Default Extension=\"rels\" ContentType=\"application/vnd.openxmlformats-package.relationships+xml\"/>\
@@ -493,6 +537,23 @@ mod tests {
         let pos: Vec<f32> = vec![0., 0., 0., 1., 0., 0., 0., 1., 0., 0., 0., 0., 0., 1., 0., 0., 0., 1.];
         let back = read(&write(&pos, None, None)).unwrap();
         assert_eq!(back, pos);
+    }
+
+    #[test]
+    fn side_objects_are_own_objects() {
+        // деталь — свой объект с именем и покраской всех треугольников
+        let a: Vec<f32> = vec![0., 0., 0., 1., 0., 0., 0., 1., 0.];
+        let b: Vec<f32> = vec![1., 0., 0., 2., 0., 0., 1., 1., 0.];
+        let z = write_with(&a, Some(b"{}"), None, &[("tab & co", &b, 6)]);
+        let parts = read_parts(&z).unwrap();
+        assert_eq!(parts.len(), 2);
+        assert_eq!((parts[0].0.as_str(), parts[1].0.as_str()), ("", "tab & co"));
+        assert_eq!((parts[0].1.clone(), parts[1].1.clone()), (a.clone(), b.clone()));
+        let zip = zip_entries(&z).unwrap();
+        let xml = String::from_utf8(zip_read(&z, &zip["3d/3dmodel.model"]).unwrap()).unwrap();
+        assert_eq!(xml.matches("paint_color=\"3C\"").count(), 1);
+        // без деталей — ровно прежний write
+        assert_eq!(write_with(&a, None, None, &[]), write(&a, None, None));
     }
 
     #[test]
