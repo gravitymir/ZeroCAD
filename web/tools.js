@@ -270,6 +270,11 @@ const ZC_TOOLS = [
           "type": "boolean",
           "description": "project the text onto the surface along -normal (seen from the normal side it stays flat)"
         },
+        "spacing": {
+          "type": "string",
+          "enum": ["mono", "proportional"],
+          "description": "letter spacing: mono (default) gives every letter 6 font columns, so a narrow I or 1 leaves wide gaps; proportional gives each letter its own width plus one column, an even gap like printed type (a space is 3 columns). Inside the text, {prop} and {mono} switch it from that point on"
+        },
         "rotate": {
           "type": "number",
           "description": "degrees, with project: turns the line in its plane counter-clockwise as seen from the normal side (-10 = 10° clockwise)"
