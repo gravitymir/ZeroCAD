@@ -107,7 +107,7 @@ _Сгенерировано из `web/tools.js` и `web/tools_native.js` скр�
 
 ### `get_state`
 
-Current model: triangle count, volume (mm³), bounding box, open edges (0 = closed solid), drawn lines, undo steps.
+Current model: triangle count, volume (mm³), bounding box, open edges (0 = closed solid), drawn lines, undo steps, folded_edges (mesh defects: a triangle lying back on its neighbour — should be 0), thin_wedges (honest knife-thin blades of material where two faces meet at under ~11°, e.g. a cut almost along a sloped wall), and round_faces — every hole, cylinder, cone and sphere still on the mesh with kind, hole (true = faces look at the axis), diameter (cone: diameter1, diameter2), center (start on the axis), axis and length in mm.
 
 Без параметров.
 
@@ -505,6 +505,7 @@ Put text on a face, centred at a point: depth > 0 embosses (raised letters), dep
 | `height` | number | да | letter height, mm (≥ 3) |
 | `depth` | number | да | mm: + raised, − engraved, 0 outline |
 | `project` | boolean |  | project the text onto the surface along -normal (seen from the normal side it stays flat) |
+| `spacing` | mono \| proportional |  | letter spacing: mono (default) gives every letter 6 font columns, so a narrow I or 1 leaves wide gaps; proportional gives each letter its own width plus one column, an even gap like printed type (a space is 3 columns). Inside the text, {prop} and {mono} switch it from that point on |
 | `rotate` | number |  | degrees, with project: turns the line in its plane counter-clockwise as seen from the normal side (-10 = 10° clockwise) |
 | `wrap` | object |  | cylinder to wrap around: axis_point and axis direction (default [0, 0, 1]) — поля: `axis_point`, `axis` |
 

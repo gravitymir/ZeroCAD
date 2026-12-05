@@ -7566,19 +7566,34 @@ function placeOutline(S, cx, cy, k){
 }
 // строка → буквы и знаки: x — колонка грубой сетки (буква 5 + просвет 1,
 // знак 7 + просвет 1 — квадрат высоты строки); adv — ширина строки в колонках
+// {prop} — пропорциональный шаг (своя ширина буквы + 1 колонка, пробел 3),
+// {mono} — ровный шаг 6; переключатели не печатаются. Бит в бит с text.rs
+function textInkCols(c){
+  const g = FONT57[c];
+  if(!g || c === ' ') return null;
+  const m = g.reduce((a, r) => a | r, 0) & 0x1f;
+  if(!m) return null;
+  let lo = 0, hi = 4;
+  while(!(m & (1 << (4 - lo)))) lo++;
+  while(!(m & (1 << (4 - hi)))) hi--;
+  return [lo, hi];
+}
 function textLayout(str){
   const items = [], ch = [...String(str)];
-  let x = 0;
+  let x = 0, prop = false;
   for(let i=0;i<ch.length;i++){
     if(ch[i] === '{'){
       const j = ch.indexOf('}', i);
       if(j > i){
         const name = ch.slice(i + 1, j).join('').toLowerCase();
+        if(name === 'prop' || name === 'mono'){ prop = name === 'prop'; i = j; continue; }
         if(!SYMBOLS[name]) throw new Error('unknown symbol {' + name + '} — known: ' + Object.keys(SYMBOLS).map(k => '{' + k + '}').join(', '));
         items.push({sym: name, x}); x += 8; i = j; continue;
       }
     }
-    items.push({ch: ch[i], x}); x += 6;
+    const k = prop ? textInkCols(ch[i]) : null;
+    if(k){ items.push({ch: ch[i], x: x - k[0]}); x += k[1] - k[0] + 2; }
+    else { items.push({ch: ch[i], x}); x += prop && ch[i] === ' ' ? 3 : 6; }
   }
   return {items, adv: x};
 }
@@ -18801,7 +18816,9 @@ const ZC_COMMANDS = {
       if(n.length() < 1e-9) throw new Error('normal must not be zero');
       n.normalize();
       const C = zcV3(a.center, 'center');
-      const str = String(a.text || '').toUpperCase();
+      const sp = a.spacing == null ? 'mono' : String(a.spacing);
+      if(sp !== 'mono' && sp !== 'proportional') throw new Error('spacing must be "mono" or "proportional"');
+      const str = (sp === 'proportional' ? '{PROP}' : '') + String(a.text || '').toUpperCase();
       textLayout(str); // неизвестный {знак} — ошибка с именами известных
       if(!textHasInk(str)) throw new Error('no printable letters (A–Z, 0–9) or {symbols}');
       const h = Math.max(3, +a.height || 10), d = snapMM(+a.depth || 0);

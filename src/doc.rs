@@ -2708,7 +2708,15 @@ fn add_text(d: &mut Doc, a: &Json) -> Result<Json, String> {
         },
         _ => String::new(),
     };
-    let st = raw.to_uppercase();
+    let sp = match a.get("spacing") {
+        None | Some(Json::Null) => "mono".to_string(),
+        Some(Json::Str(t)) => t.clone(),
+        Some(v) => v.dump(),
+    };
+    if sp != "mono" && sp != "proportional" {
+        return Err("spacing must be \"mono\" or \"proportional\"".into());
+    }
+    let st = if sp == "proportional" { "{PROP}".to_string() } else { String::new() } + &raw.to_uppercase();
     crate::text::layout(&st)?; // неизвестный {знак} — ошибка с именами известных
     if !crate::text::has_ink(&st) {
         return Err("no printable letters (A–Z, 0–9) or {symbols}".into());
