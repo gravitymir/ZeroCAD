@@ -12,7 +12,8 @@
 //! пачка врезок за один вызов (контур текста, заживление перекрытий);
 //! `tidy_slivers` (`tidySlivers`) — чистка щепок целиком, с замком линий.
 //! `heal_coplanar_overlaps` (`healCoplanarOverlaps`) — заживление копланарных
-//! перекрытий, обе фазы.
+//! перекрытий, обе фазы; `retile_folds` (`retileFolds`) — кусок плоскости с
+//! загибом замащивается заново (retile.rs).
 //! `weld_vertices` (`weldVertices`) и `collapse_collinear_vertices`
 //! (`collapseCollinearVertices`) — сварка расщеплённых точек и вершины на прямых.
 //! Хвост ремонта (`cracks.rs`): `weldOpenVertices`, `dropFlapSlivers`,
@@ -45,6 +46,8 @@ pub use cracks::{non_manifold_edge_count, boundary_loops, close_sliver_holes, dr
 pub use collinear::{collapse_collinear_vertices, weld_vertices, Protect};
 mod coplanar;
 pub use coplanar::heal_coplanar_overlaps;
+mod retile;
+pub use retile::retile_folds;
 mod slivers;
 mod text;
 pub use text::text_carve;

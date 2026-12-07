@@ -1649,6 +1649,43 @@ def an_edge_move_drops_the_end_slide_when_the_neighbour_is_too_narrow():
 
 
 @case
+def a_fold_from_a_fanned_face_is_retiled():
+    """Заход 69: кусок плоскости с загибом замащивается заново (`retileFolds`
+    и `retile_folds` — шестая свеча лестницы `fixFolds`).
+
+    Два отказа из стресса, оба `move_edge` после фаски по рёбрам. Вершина,
+    поехавшая внутри плоской грани, переходит хорду её веера, и две дольки
+    веера оказываются навстречу — плёнка нулевой толщины. Ни переворот ребра,
+    ни ремонт пары их не берут: перекрытие частичное, четырёхугольник
+    невыпуклый. Новая разбивка берёт: границу куска (по ней пришиты стенки)
+    она сохраняет дословно, внутрь кладёт earcut с дырами, а за ней идёт
+    `healTJLoop` — earcut пропускает вершины на прямой, и без него на их
+    месте остаются Т-стыки и дыры.
+    * полка (зерно 300012): 5 загибов → 0, треугольников 6722 → 5692
+      (новая разбивка грани короче прежнего веера);
+    * плитка (зерно 300012): 2 → 0, треугольников столько же, 3126.
+    Числа обязаны совпадать с документом сервера бит в бит — грань
+    замащивается earcut'ом, и любое расхождение в обходе петель видно сразу
+    по числу треугольников."""
+    call('import_3mf', {'path': 'tests/fixtures/bench_shelf.3mf'})
+    call('bevel_edges', {'points': [[43.9, 236.0, 9.2665]], 'size': 1.17, 'segments': 4})
+    d = call('move_edge', {'point': [31.636, 229.0, 28.1], 'distance': 1.04, 'end': 'face'})
+    closed(d, 'edge moved on the shelf')
+    assert d['folded_edges'] == 0, d
+    assert d['triangles'] == 5692, d
+    near(d['volume_mm3'], 136566.693, 0.01, 'shelf volume')
+    near(d['volume_change_mm3'], 479.48, 0.01, 'shelf edge move change')
+
+    call('import_3mf', {'path': 'tests/fixtures/bench_plate.3mf'})
+    call('bevel_edges', {'points': [[16.929, 205.571, 0.8]], 'size': 1.17, 'segments': 4})
+    d = call('move_edge', {'point': [21.0, 197.429, 0.8], 'distance': 1.04, 'end': 'face'})
+    closed(d, 'edge moved on the plate')
+    assert d['folded_edges'] == 0, d
+    assert d['triangles'] == 3126, d
+    near(d['volume_change_mm3'], 2.262, 0.01, 'plate edge move change')
+
+
+@case
 def the_shelf_survives_a_mirror_and_a_text():
     """Три сбоя BROKEN из стресса (заход 53), все на эталоне FINAL.
 
@@ -1659,7 +1696,13 @@ def the_shelf_survives_a_mirror_and_a_text():
     часть которой ушла внутрь материала копии, давала 107 открытых рёбер
     и +331 мм³ вместо +16.6 (хорды объём менять не должны вовсе).
     Третий случай — объединение четырёх копий полки — булева честно не
-    вытягивает, и команда обязана отказать, а не отдать дырявое тело."""
+    вытягивает: до захода 69 она отдавала 12 открытых рёбер и команда
+    отказывала. Заход 69 закрыл это не в булевой, а в лестнице лечилок:
+    перепланировка копланарной группы (`retileFolds`) убрала загибы, а
+    `healTJLoop` и `cleanupMesh` за ней зашили и те 12 рёбер. Тело выходит
+    замкнутым, объём лестница меняет не больше чем на допуск (у 295 тысяч
+    мм³ это 2.95), и команда работает вместо отказа. Числа обязаны быть
+    одни и те же во вкладке и в документе сервера."""
     FINAL = 'tests/fixtures/bench_final.3mf'
     call('import_3mf', {'path': FINAL})
     d = call('extrude_face', {'point': [58.4457, 223.0411, 0], 'normal': [0, 0, -1], 'distance': -0.82})
@@ -1680,14 +1723,15 @@ def the_shelf_survives_a_mirror_and_a_text():
     d = call('transform_body', {'move': [-1.44, -4.06, 3.73], 'copies': 1})
     closed(d, 'move with a copy before the mirror')
     tris, vol = d['triangles'], d['volume_mm3']
-    try:
-        d = call('mirror_body', {'plane_point': [108.3, 44.0712, 26.3668], 'plane_normal': [0, 0, 1], 'mode': 'join'})
-        raise AssertionError('a mirror that tears the body must be refused, got ' + repr(d))
-    except McpError as e:
-        assert 'would break the body (12 open edges)' in str(e), e
-    d = call('get_state', {})
-    closed(d, 'after the refused mirror')
-    assert (d['triangles'], d['volume_mm3'], d['undo_steps']) == (tris, vol, 1), d
+    assert (tris, d['open_edges']) == (112944, 0), d
+    d = call('mirror_body', {'plane_point': [108.3, 44.0712, 26.3668], 'plane_normal': [0, 0, 1], 'mode': 'join'})
+    closed(d, 'mirror join on four shelf copies')
+    assert d['folded_edges'] == 0, d
+    assert d['triangles'] == 192066, d
+    near(d['volume_mm3'], 294911.177, 0.01, 'four copies joined')
+    d = call('undo', {})
+    assert (d['triangles'], d['undo_steps']) == (tris, 1), d
+    near(d['volume_mm3'], vol, 0.001, 'undo after the mirror')
 
 
 def call_headless(tool, args=None):
