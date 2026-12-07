@@ -1075,6 +1075,26 @@ fn restore_snap(d: &mut Doc, s: Snap) {
 const HEALTH_GUARD: [&str; 7] = ["extrude_face", "cut_through", "cut_plane", "add_text", "shell_body", "move_edge", "mirror_body"];
 const FOLD_GUARD: [&str; 6] = ["extrude_face", "cut_through", "cut_plane", "add_text", "shell_body", "move_edge"];
 
+/// Числа в ответе — заново после лечилки загибов (`retell` в `exec`):
+/// все ключи `summary` (треугольники, объём, рёбра, загибы) и
+/// `volume_change_mm3` — у всех команд это объём после минус объём до.
+/// Остальные ключи (`face_area_mm2`, `solid_volume_mm3`, `depth_mm`)
+/// лечилка не меняет. Бит в бит с `zcRetell` в app.js
+fn retell(d: &Doc, r: Json, v0: f64) -> Json {
+    let mut kv = match r {
+        Json::Obj(kv) => kv,
+        other => return other,
+    };
+    let mut fresh: Vec<(&'static str, Json)> = summary(d);
+    fresh.push(("volume_change_mm3", Json::Num(fixed(mesh_volume(&d.mesh) - v0, 3))));
+    for (k, v) in kv.iter_mut() {
+        if let Some((_, nv)) = fresh.iter().find(|(fk, _)| fk == k) {
+            *v = nv.clone();
+        }
+    }
+    Json::Obj(kv)
+}
+
 fn change_of(res: &[(&'static str, Json)]) -> f64 {
     res.iter().find(|(k, _)| *k == "volume_change_mm3").and_then(|(_, v)| v.as_f64()).unwrap_or(0.0)
 }
@@ -1966,12 +1986,28 @@ fn tidy_after_edit(d: &mut Doc) {
 /// fixFolds: треугольник, сложенный на соседа в той же плоскости, — лестница
 /// лечилок по порядку: переворот ребра (`flip_folds`), ремонт пары
 /// щепка-на-грани (`repair_fold_pairs`, им в заходе 50 вылечилось зеркало),
-/// аннигиляция копланарных слоёв (`heal_coplanar_overlaps`). Каждая берётся
-/// только если загибов стало строго меньше, а открытых, немногообразных
-/// рёбер и объёма не хуже; после каждой удачи пробуем остальные снова.
+/// аннигиляция копланарных слоёв (`heal_coplanar_overlaps`), переворот щепки
+/// высотой до 0.05 мм (`flip_needles`) и сварка вершин ближе 3 мкм
+/// (`weld_vertices`). Каждая берётся только если загибов стало строго
+/// меньше, а открытых, немногообразных рёбер и объёма не хуже; после каждой
+/// удачи пробуем остальные снова.
 /// Было только `flip_folds` — на сложенной плёнке от среза, правки шага и
 /// сдвига ребра он отдаёт None, и загибы доезжали до экспорта.
-/// Зовут импорт, выдавливание и правки граней и рёбер
+///
+/// Последние две свечи — из захода 67, обе по зондам стресса:
+/// * `flip_needles` с порогом 0.05 мм: дно кармана после `shell_body` на
+///   шестерне (`gear --seed 2 --first 16`) — в плоскости z = 0.025 лежат 316
+///   треугольников одной ориентации и один обратной площадью 0.16 мм², это
+///   щепка длиной 17 мм и высотой 18 мкм. В `tidy_slivers` переворот зовётся
+///   с порогом 0.01 мм и такую щепку пропускает;
+/// * `weld_vertices` с порогом 3 мкм: грань z = 70 после `extrude_face`
+///   (`final --seed 2 --first 2`) — два треугольника на одной площади
+///   1.28 мм² навстречу друг другу, потому что их третьи вершины
+///   (1.9990, 47.0010) и (2.0010, 46.9990) разъехались на 2.8 мкм. Сварка
+///   в `heal_all` идёт с порогом 1.5 мкм и этой пары не видит.
+///
+/// Зовут импорт, выдавливание, правки граней и рёбер (список `FOLD_GUARD`
+/// в `exec`) и переносы тела
 fn fix_folds(d: &mut Doc) {
     for _ in 0..3 {
         let f0 = zc_core::fold_kinds(&d.mesh).0;
@@ -1985,6 +2021,8 @@ fn fix_folds(d: &mut Doc) {
             zc_core::flip_folds(&d.mesh),
             zc_core::repair_fold_pairs(&d.mesh, 4).ok().map(|r| zc_core::cleanup_mesh(&r).unwrap_or(r)),
             zc_core::heal_coplanar_overlaps(&d.mesh).map(|r| zc_core::cleanup_mesh(&r).unwrap_or(r)),
+            zc_core::flip_needles(&d.mesh, 0.05, 12).map(|r| zc_core::cleanup_mesh(&r).unwrap_or(r)),
+            zc_core::weld_vertices(&d.mesh, 0.003).map(|r| zc_core::cleanup_mesh(&r).unwrap_or(r)),
         ];
         for m in cands.into_iter().flatten() {
             if zc_core::fold_kinds(&m).0 < f0
@@ -5556,6 +5594,20 @@ fn exec(d: &mut Doc, name: &str, args: &Json) -> Result<Json, String> {
     };
     let res = match res {
         Ok(r) if guard => {
+            let mut r = r;
+            // Лестница лечилок — здесь, а не в каждой команде: до захода 67
+            // её звали только импорт, выдавливание и переносы тела, так что
+            // сдвиг ребра, сквозной вырез, срез, текст и оболочка отказывали,
+            // ни разу не попробовав починить. Чинить до приговора — и отказ
+            // остаётся только там, где лечилки правда не берут
+            if folds_too && zc_core::fold_kinds(&d.mesh).0 > f0 {
+                let v0 = snap0.as_ref().map(|s| mesh_volume(&s.mesh)).unwrap_or(0.0);
+                let before = d.mesh.clone();
+                fix_folds(d);
+                if d.mesh != before {
+                    r = retell(d, r, v0);
+                }
+            }
             let (o1, n1) = (zc_core::open_edge_count(&d.mesh), zc_core::non_manifold_edge_count(&d.mesh));
             let f1 = if folds_too { zc_core::fold_kinds(&d.mesh).0 } else { f0 };
             let mut what = Vec::new();
@@ -5571,6 +5623,21 @@ fn exec(d: &mut Doc, name: &str, args: &Json) -> Result<Json, String> {
             if what.is_empty() {
                 Ok(r)
             } else {
+                // Зонд для разбора отказов: ZC_FOLD_DUMP=<папка> у тестового
+                // сервера кладёт туда пару STL на каждый отказ — сетку до
+                // команды и ту, что отказ забраковал. Иначе её не достать
+                // вовсе (откат уже прошёл), а по стрессу их разом восемь.
+                // Так найдены все три плёнки захода 67. Дамп — до отката,
+                // сетка документа тут ещё испорченная
+                if let Ok(dir) = std::env::var("ZC_FOLD_DUMP") {
+                    static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+                    let i = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    let _ = std::fs::write(format!("{dir}/{i:02}_{name}_broken.stl"), stl_bytes(&d.mesh));
+                    if let Some(s) = &snap0 {
+                        let _ = std::fs::write(format!("{dir}/{i:02}_{name}_before.stl"), stl_bytes(&s.mesh));
+                    }
+                    eprintln!("ZC_FOLD_DUMP {i:02} {name}: {}", what.join(", "));
+                }
                 while d.undo.len() > u0 {
                     drop_last(d);
                 }

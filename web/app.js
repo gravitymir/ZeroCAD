@@ -18295,6 +18295,18 @@ function zcSolidFinish(snap, pos, v0, vol, arr, op){
   return Object.assign({solid_volume_mm3: +Math.abs(vol).toFixed(3),
     volume_change_mm3: +(meshVolumeOf(mesh.geometry.attributes.position.array) - v0).toFixed(3)}, zcSummary());
 }
+// Числа в ответе — заново после лечилки загибов (zcExec): все ключи
+// zcSummary (треугольники, объём, рёбра, загибы) и volume_change_mm3 — у всех
+// команд это объём после минус объём до. Остальные ключи (face_area_mm2,
+// solid_volume_mm3, depth_mm) лечилка не меняет.
+// Бит в бит с retell в doc.rs
+function zcRetell(res, v0){
+  if(!res || typeof res !== 'object' || Array.isArray(res)) return res;
+  const fresh = Object.assign({volume_change_mm3:
+    +(meshVolumeOf(mesh.geometry.attributes.position.array) - v0).toFixed(3)}, zcSummary());
+  for(const k in res) if(k in fresh) res[k] = fresh[k];
+  return res;
+}
 function zcSummary(){
   const pos = mesh.geometry.attributes.position.array;
   const fk = foldKinds(pos); // загибы-изъяны и честные клинья
@@ -20160,6 +20172,20 @@ async function zcExec(name, a){
     if(res && typeof res === 'object' && !Array.isArray(res)) res.pattern_copies = a.pattern.count | 0;
   } else res = await c.run(a);
   if(guard && mesh){
+    // Лестница лечилок — здесь, а не в каждой команде: до захода 67 её звали
+    // только импорт, выдавливание и переносы тела, так что сдвиг ребра,
+    // сквозной вырез, срез, текст и оболочка отказывали, ни разу не
+    // попробовав починить. Чинить до приговора — и отказ остаётся только
+    // там, где лечилки правда не берут
+    if(foldsToo && foldKinds(mesh.geometry.attributes.position.array)[0] > f0){
+      const before = mesh.geometry.attributes.position.array.slice();
+      fixFolds();
+      const now = mesh.geometry.attributes.position.array;
+      if(!(now.length === before.length && before.every((x, i) => x === now[i]))){
+        res = zcRetell(res, meshVolumeOf(snap0.pos));
+        extractEdges();   // рёбра на экране — от вылеченной сетки (у документа их нет)
+      }
+    }
     const o1 = openEdgeCount(), n1 = nonManifoldEdgeCount();
     const f1 = foldsToo ? foldKinds(mesh.geometry.attributes.position.array)[0] : f0;
     const what = [o1 > o0 ? (o1 - o0) + ' open edges' : '',

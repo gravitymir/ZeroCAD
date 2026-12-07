@@ -1573,6 +1573,48 @@ def export_3mf_and_open_it_back():
 
 
 @case
+def folds_from_an_edit_are_healed_not_refused():
+    """Заход 67: лестница лечилок — до приговора, а не в отдельных командах.
+
+    Три отказа из стресса, зерно 2. Все три — плёнка нулевой толщины в
+    плоской грани, и до захода 67 команда её даже не пробовала починить:
+    `fix_folds` звали только импорт, выдавливание и переносы тела.
+    * шестерня, `shell_body`: в плоскости z = 0.025 дна кармана 316
+      треугольников одной ориентации и один обратной площадью 0.16 мм² —
+      щепка длиной 17 мм и высотой 18 мкм (новая свеча `flip_needles` с
+      порогом 0.05 мм; в `tidy_slivers` порог 0.01 мм и щепку пропускает);
+    * плитка, `move_edge`: берёт первая же свеча (`flip_folds`) — ей просто
+      не давали хода;
+    * FINAL, `extrude_face`: грань z = 70, два треугольника на одной площади
+      1.28 мм² навстречу друг другу, потому что их третьи вершины
+      (1.9990, 47.0010) и (2.0010, 46.9990) разъехались на 2.8 мкм (новая
+      свеча `weld_vertices` с порогом 3 мкм; в `heal_all` порог 1.5 мкм).
+    Числа в ответе после лечилки считаются заново (`retell`): объём тела
+    меняется на сотые мм³, и `volume_change_mm3` обязан быть от вылеченной
+    сетки, иначе история запишет не тот привес."""
+    call('new_shape', {'shape': 'gear'})
+    call('cut_plane', {'point': [-67.1794, 19.6507, 6.065], 'normal': [0, 0, 1]})
+    call('transform_body', {'move': [-1.25, -3.22, -3.74], 'copies': 1})
+    d = call('shell_body', {'thickness': 2.3})
+    closed(d, 'hollowed gear')
+    assert d['folded_edges'] == 0, d
+    # 79220.585 до лечилки: переворот щепки меняет объём на 0.078 мм³
+    near(d['volume_mm3'], 79220.507, 0.01, 'hollowed gear volume')
+    near(d['volume_change_mm3'], -71785.28, 0.01, 'hollowed gear change')
+
+    call('import_3mf', {'path': 'tests/fixtures/bench_plate.3mf'})
+    d = call('move_edge', {'point': [6.071, 110.571, 0.8], 'distance': 1.88, 'end': 'straight'})
+    closed(d, 'edge moved on the plate')
+    assert d['folded_edges'] == 0, d
+
+    call('import_3mf', {'path': 'tests/fixtures/bench_final.3mf'})
+    d = call('extrude_face', {'point': [2.0, 211.5177, 53.6605], 'normal': [1.0, 0.0, 0.0], 'distance': 3.99})
+    closed(d, 'face extruded on FINAL')
+    assert d['folded_edges'] == 0, d
+    assert d['triangles'] == 60826, d
+
+
+@case
 def the_shelf_survives_a_mirror_and_a_text():
     """Три сбоя BROKEN из стресса (заход 53), все на эталоне FINAL.
 
