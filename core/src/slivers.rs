@@ -80,27 +80,8 @@ fn emit(out: &mut Vec<f32>, p: V3) {
 /// `openEdgeCount` + `nonManifoldEdgeCount`: открытые рёбра считаются без
 /// вырожденных треугольников, немногообразные — по всем
 pub(crate) fn bad_edges(pos: &[f32]) -> usize {
-    let mut open: FxMap<(K, K), u32> = FxMap::default();
-    let mut all: FxMap<(K, K), u32> = FxMap::default();
-    for t in pos.chunks_exact(9) {
-        let f = |j: usize| t[j] as f64;
-        let (ux, uy, uz) = (f(3) - f(0), f(4) - f(1), f(5) - f(2));
-        let (vx, vy, vz) = (f(6) - f(0), f(7) - f(1), f(8) - f(2));
-        let degenerate = js_hypot3(uy * vz - uz * vy, uz * vx - ux * vz, ux * vy - uy * vx) < 1e-6;
-        let k = [key_of(f(0), f(1), f(2)), key_of(f(3), f(4), f(5)), key_of(f(6), f(7), f(8))];
-        for e in 0..3 {
-            let (k1, k2) = (k[e], k[(e + 1) % 3]);
-            if k1 == k2 {
-                continue;
-            }
-            let ek = if k1 < k2 { (k1, k2) } else { (k2, k1) };
-            *all.entry(ek).or_insert(0) += 1;
-            if !degenerate {
-                *open.entry(ek).or_insert(0) += 1;
-            }
-        }
-    }
-    open.values().filter(|&&c| c == 1).count() + all.values().filter(|&&c| c > 2).count()
+    let c = crate::cracks::edge_counts(pos);
+    c.values().filter(|c| c.0 == 1).count() + c.values().filter(|c| c.1 > 2).count()
 }
 
 /// `meshVolumeOf`: знаковый объём, сумма в том же порядке
@@ -325,61 +306,69 @@ pub fn weld_tiny_edges_locked(pos: &[f32], max_len: f64, lock: Option<&Lock>) ->
 fn det(p: V3, q: V3, r: V3) -> f64 {
     p[0] * (q[1] * r[2] - q[2] * r[1]) - p[1] * (q[0] * r[2] - q[2] * r[0]) + p[2] * (q[0] * r[1] - q[1] * r[0])
 }
-/// множество как отсортированный список без повторов
-fn sorted_dedup(v: &mut Vec<u32>) {
-    v.sort_unstable();
-    v.dedup();
-}
 
+/// Сетка правится на месте: номера вершин — с первого прохода, треугольники
+/// идут в прежнем порядке, выпавшие вычёркиваются. Прежде каждый проход
+/// собирал сетку заново из чисел (ключи — хеш на 3·nt углов, рёбра — ещё
+/// хеш) и выписывал её обратно. Номера вершин на результат не влияют: от них
+/// зависит только порядок внутри множеств, а порядок рёбер и треугольников —
+/// прежний (рёбра — по первому появлению), так что выход тот же бит в бит
 pub fn collapse_short_edges(pos: &[f32], max_len: f64, max_passes: usize, max_dv: f64, lock: &Lock) -> Option<Vec<f32>> {
-    let mut cur: Option<Vec<f32>> = None;
+    let m = keyed(pos);
+    let nv = m.p.len();
+    let p = &m.p;
+    let mut tris: Vec<[u32; 3]> = m.key_at.chunks_exact(3).map(|c| [c[0], c[1], c[2]]).collect();
+    let mut changed = false;
+    let mut ta_off = vec![0u32; nv + 1];
+    let mut ta_buf: Vec<u32> = Vec::new();
+    let mut fill: Vec<u32> = vec![0; nv];
+    let mut map: Vec<u32> = vec![u32::MAX; nv];
+    let mut touched = vec![false; nv];
+    // грубый отсев по квадрату длины; точная проверка — как прежде, hypot
+    let lim2 = max_len * max_len * 1.001;
+    let (mut na, mut nbb): (Vec<u32>, Vec<u32>) = (Vec::new(), Vec::new());
     for _pass in 0..max_passes {
-        let src: &[f32] = cur.as_deref().unwrap_or(pos);
-        let nt = src.len() / 9;
-        let m = keyed(src);
-        let nv = m.p.len();
-        let ka = &m.key_at;
-        let p = &m.p;
-        // соседи вершины и треугольники ребра (рёбра — в порядке появления)
-        let mut nb: Vec<Vec<u32>> = vec![Vec::new(); nv];
-        let mut edge_id: FxMap<(u32, u32), u32> = FxMap::default();
-        let mut edges: Vec<((u32, u32), Vec<u32>)> = Vec::new();
-        for t in 0..nt {
-            for e in 0..3 {
-                let (a, b) = (ka[t * 3 + e], ka[t * 3 + (e + 1) % 3]);
-                if a == b {
+        // треугольники при вершине — по возрастанию номера, без повторов
+        ta_off.fill(0);
+        for k in &tris {
+            ta_off[k[0] as usize + 1] += 1;
+            if k[1] != k[0] {
+                ta_off[k[1] as usize + 1] += 1;
+            }
+            if k[2] != k[0] && k[2] != k[1] {
+                ta_off[k[2] as usize + 1] += 1;
+            }
+        }
+        for v in 0..nv {
+            ta_off[v + 1] += ta_off[v];
+        }
+        ta_buf.clear();
+        ta_buf.resize(ta_off[nv] as usize, 0);
+        fill.copy_from_slice(&ta_off[..nv]);
+        for (t, k) in tris.iter().enumerate() {
+            for j in 0..3 {
+                let x = k[j] as usize;
+                if (j == 1 && k[0] == k[1]) || (j == 2 && (k[0] == k[2] || k[1] == k[2])) {
                     continue;
                 }
-                nb[a as usize].push(b);
-                nb[b as usize].push(a);
-                let ek = if a < b { (a, b) } else { (b, a) };
-                let next = edges.len() as u32;
-                let i = *edge_id.entry(ek).or_insert_with(|| {
-                    edges.push((ek, Vec::new()));
-                    next
-                });
-                let ts = &mut edges[i as usize].1;
-                if ts.last() != Some(&(t as u32)) {
-                    ts.push(t as u32);
-                }
+                ta_buf[fill[x] as usize] = t as u32;
+                fill[x] += 1;
             }
         }
-        for s in nb.iter_mut() {
-            sorted_dedup(s);
-        }
-        // треугольники при вершине — по возрастанию номера, без повторов
-        let mut tri_at: Vec<Vec<u32>> = vec![Vec::new(); nv];
-        for t in 0..nt {
-            for j in 0..3 {
-                let l = &mut tri_at[ka[t * 3 + j] as usize];
-                if l.last() != Some(&(t as u32)) {
-                    l.push(t as u32);
+        let tri_at = |v: u32| -> &[u32] { &ta_buf[ta_off[v as usize] as usize..ta_off[v as usize + 1] as usize] };
+        let tris_r = &tris;
+        // соседи вершины — отсортированы, без повторов
+        let nbrs = |v: u32, out: &mut Vec<u32>| {
+            out.clear();
+            for &t in tri_at(v) {
+                for x in tris_r[t as usize] {
+                    if x != v {
+                        out.push(x);
+                    }
                 }
             }
-        }
-        let tri = |t: u32| -> [u32; 3] {
-            let o = t as usize * 3;
-            [ka[o], ka[o + 1], ka[o + 2]]
+            out.sort_unstable();
+            out.dedup();
         };
         let opp = |k: &[u32; 3], a: u32| -> (V3, V3) {
             let i = k.iter().position(|&x| x == a).unwrap();
@@ -388,17 +377,16 @@ pub fn collapse_short_edges(pos: &[f32], max_len: f64, max_passes: usize, max_dv
         let move_vol = |a: u32, b: u32| -> f64 {
             let (pa, pb) = (p[a as usize], p[b as usize]);
             let mut dv = 0.0f64;
-            for &t in &tri_at[a as usize] {
-                let k = tri(t);
-                let (q, r) = opp(&k, a);
+            for &t in tri_at(a) {
+                let (q, r) = opp(&tris_r[t as usize], a);
                 dv += (det(pb, q, r) - det(pa, q, r)) / 6.0;
             }
             dv.abs()
         };
         let collapse_flips = |a: u32, b: u32| -> bool {
             let (pa, pb) = (p[a as usize], p[b as usize]);
-            for &t in &tri_at[a as usize] {
-                let k = tri(t);
+            for &t in tri_at(a) {
+                let k = tris_r[t as usize];
                 if k.contains(&b) {
                     continue;
                 }
@@ -422,50 +410,67 @@ pub fn collapse_short_edges(pos: &[f32], max_len: f64, max_passes: usize, max_dv
             }
             false
         };
-        // короткие рёбра; a — меньший ключ как СТРОКА (так их разбирает JS),
-        // это важно только при равных объёмах
+        // число треугольников ребра x–y
+        let ecount = |x: u32, y: u32| tri_at(x).iter().filter(|&&t| tris_r[t as usize].contains(&y)).count();
+        // короткие рёбра в порядке первого появления; a — меньший ключ как
+        // СТРОКА (так их разбирает JS), это важно только при равных объёмах
         struct Cand {
             a: u32,
             b: u32,
             l: f64,
-            ei: usize,
         }
         let mut cand: Vec<Cand> = Vec::new();
-        for (ei, ((x, y), _)) in edges.iter().enumerate() {
-            let (pa, pb) = (p[*x as usize], p[*y as usize]);
-            let l = hyp(sub(pa, pb));
-            if l > max_len {
-                continue;
+        for (t, k) in tris.iter().enumerate() {
+            for e in 0..3 {
+                let (x, y) = (k[e], k[(e + 1) % 3]);
+                if x == y {
+                    continue;
+                }
+                let (pa, pb) = (p[x as usize], p[y as usize]);
+                let d = sub(pa, pb);
+                if d[0] * d[0] + d[1] * d[1] + d[2] * d[2] > lim2 {
+                    continue;
+                }
+                let l = hyp(d);
+                if l > max_len {
+                    continue;
+                }
+                // ребро уже встречалось — в раннем треугольнике или раньше в этом
+                let first = tri_at(x).iter().find(|&&u| tris_r[u as usize].contains(&y)).copied();
+                if first != Some(t as u32) || (0..e).any(|f| {
+                    let (u, w) = (k[f], k[(f + 1) % 3]);
+                    (u == x && w == y) || (u == y && w == x)
+                }) {
+                    continue;
+                }
+                let (va, vb) = (move_vol(x, y), move_vol(y, x));
+                let ok_a = lock.can_move(pa, pb) && va <= max_dv;
+                let ok_b = lock.can_move(pb, pa) && vb <= max_dv;
+                if !ok_a && !ok_b {
+                    continue;
+                }
+                let x_first = kstr(&m.keys[x as usize]) < kstr(&m.keys[y as usize]);
+                let (a, b, ok_a, ok_b, va, vb) = if x_first {
+                    (x, y, ok_a, ok_b, va, vb)
+                } else {
+                    (y, x, ok_b, ok_a, vb, va)
+                };
+                let keep_b = ok_a && (!ok_b || va <= vb);
+                cand.push(Cand { a: if keep_b { a } else { b }, b: if keep_b { b } else { a }, l });
             }
-            let (va, vb) = (move_vol(*x, *y), move_vol(*y, *x));
-            let ok_a = lock.can_move(pa, pb) && va <= max_dv;
-            let ok_b = lock.can_move(pb, pa) && vb <= max_dv;
-            if !ok_a && !ok_b {
-                continue;
-            }
-            // (x, y) — порядок номеров; JS берёт a = меньший как строка
-            let x_first = kstr(&m.keys[*x as usize]) < kstr(&m.keys[*y as usize]);
-            let (a, b, ok_a, ok_b, va, vb) = if x_first {
-                (*x, *y, ok_a, ok_b, va, vb)
-            } else {
-                (*y, *x, ok_b, ok_a, vb, va)
-            };
-            let keep_b = ok_a && (!ok_b || va <= vb);
-            cand.push(Cand { a: if keep_b { a } else { b }, b: if keep_b { b } else { a }, l, ei });
         }
         if cand.is_empty() {
             break;
         }
         cand.sort_by(|x, y| x.l.partial_cmp(&y.l).unwrap_or(std::cmp::Ordering::Equal));
-        let mut map: Vec<u32> = vec![u32::MAX; nv];
-        let mut touched = vec![false; nv];
-        let mut mapped = 0;
+        let mut mapped: Vec<u32> = Vec::new();
         for c in &cand {
             let (a, b) = (c.a as usize, c.b as usize);
             if touched[a] || touched[b] {
                 continue;
             }
-            let (na, nbb) = (&nb[a], &nb[b]);
+            nbrs(c.a, &mut na);
+            nbrs(c.b, &mut nbb);
             let mut common = 0;
             let (mut i, mut j) = (0, 0);
             while i < na.len() && j < nbb.len() {
@@ -479,81 +484,117 @@ pub fn collapse_short_edges(pos: &[f32], max_len: f64, max_passes: usize, max_dv
                     j += 1;
                 }
             }
-            if common != edges[c.ei].1.len() {
+            if common != ecount(c.a, c.b) {
                 continue;
             }
             if collapse_flips(c.a, c.b) {
                 continue;
             }
             map[a] = c.b;
-            mapped += 1;
+            mapped.push(c.a);
             touched[a] = true;
             touched[b] = true;
-            for &k in na {
-                touched[k as usize] = true;
-            }
-            for &k in nbb {
+            for &k in na.iter().chain(nbb.iter()) {
                 touched[k as usize] = true;
             }
         }
-        if mapped == 0 {
+        if mapped.is_empty() {
             break;
         }
-        let mut out = Vec::with_capacity(src.len());
-        for t in 0..nt {
-            let k: [u32; 3] = std::array::from_fn(|j| {
-                let kk = ka[t * 3 + j];
-                let mm = map[kk as usize];
-                if mm == u32::MAX { kk } else { mm }
-            });
-            if k[0] == k[1] || k[1] == k[2] || k[0] == k[2] {
-                continue;
+        tris.retain_mut(|k| {
+            for x in k.iter_mut() {
+                let mm = map[*x as usize];
+                if mm != u32::MAX {
+                    *x = mm;
+                }
             }
-            for kk in k {
-                emit(&mut out, p[kk as usize]);
-            }
+            !(k[0] == k[1] || k[1] == k[2] || k[0] == k[2])
+        });
+        for a in mapped {
+            map[a as usize] = u32::MAX;
         }
-        cur = Some(out);
+        touched.fill(false);
+        changed = true;
     }
-    cur
+    if !changed {
+        return None;
+    }
+    let mut out = Vec::with_capacity(tris.len() * 9);
+    for k in &tris {
+        for &kk in k {
+            emit(&mut out, p[kk as usize]);
+        }
+    }
+    Some(out)
 }
 
 // ---------- flipNeedles ----------
 
+/// Как и схлопывание — на месте: позиции вершин не меняются, у треугольника
+/// длинное ребро и высота считаются один раз, новые идут в конец списка
 pub fn flip_needles(pos: &[f32], h_max: f64, max_passes: usize) -> Option<Vec<f32>> {
-    let mut cur: Option<Vec<f32>> = None;
-    for _pass in 0..max_passes {
-        let src: &[f32] = cur.as_deref().unwrap_or(pos);
-        let nt = src.len() / 9;
-        let m = keyed(src);
-        let p = &m.p;
-        let tk = |t: usize| -> [u32; 3] { [m.key_at[t * 3], m.key_at[t * 3 + 1], m.key_at[t * 3 + 2]] };
-        // направленное ребро -> треугольник (последний, как Map.set в JS)
-        let mut e: FxMap<(u32, u32), u32> = FxMap::default();
-        e.reserve(nt * 3);
-        for t in 0..nt {
-            let k = tk(t);
-            for j in 0..3 {
-                e.insert((k[j], k[(j + 1) % 3]), t as u32);
+    let m = keyed(pos);
+    let p = &m.p;
+    let nv = p.len();
+    let mut tris: Vec<[u32; 3]> = m.key_at.chunks_exact(3).map(|c| [c[0], c[1], c[2]]).collect();
+    let cr = |a: u32, b: u32, c: u32| {
+        let pa = p[a as usize];
+        cross(sub(p[b as usize], pa), sub(p[c as usize], pa))
+    };
+    // (a, b, v, L)
+    let longest = |k: [u32; 3]| -> (u32, u32, u32, f64) {
+        let mut best: Option<(u32, u32, u32, f64)> = None;
+        for j in 0..3 {
+            let (a, b) = (k[j], k[(j + 1) % 3]);
+            let l = len(sub(p[a as usize], p[b as usize]));
+            if best.is_none() || l > best.unwrap().3 {
+                best = Some((a, b, k[(j + 2) % 3], l));
             }
         }
-        let cr = |a: u32, b: u32, c: u32| {
-            let pa = p[a as usize];
-            cross(sub(p[b as usize], pa), sub(p[c as usize], pa))
-        };
-        // (a, b, v, L, h)
-        let longest = |k: [u32; 3]| -> (u32, u32, u32, f64) {
-            let mut best: Option<(u32, u32, u32, f64)> = None;
-            for j in 0..3 {
-                let (a, b) = (k[j], k[(j + 1) % 3]);
-                let l = len(sub(p[a as usize], p[b as usize]));
-                if best.is_none() || l > best.unwrap().3 {
-                    best = Some((a, b, k[(j + 2) % 3], l));
-                }
+        best.unwrap()
+    };
+    let height = |b: (u32, u32, u32, f64)| len(cr(b.0, b.1, b.2)) / b.3;
+    // щепка ли треугольник: (a, b, v, h) при h < h_max
+    let needle = |k: [u32; 3]| -> Option<(u32, u32, u32, f64)> {
+        if k[0] == k[1] || k[1] == k[2] || k[0] == k[2] {
+            return None;
+        }
+        let b = longest(k);
+        let h = height(b);
+        if h < h_max { Some((b.0, b.1, b.2, h)) } else { None }
+    };
+    let mut nd: Vec<Option<(u32, u32, u32, f64)>> = tris.iter().map(|&k| needle(k)).collect();
+    let mut changed = false;
+    let mut off = vec![0u32; nv + 1];
+    let mut fill: Vec<u32> = vec![0; nv];
+    let mut out_e: Vec<(u32, u32)> = Vec::new();
+    let mut busy = vec![false; nv];
+    for _pass in 0..max_passes {
+        let nt = tris.len();
+        // направленное ребро -> треугольник (последний, как Map.set в JS):
+        // списки исходящих рёбер по вершинам, по возрастанию t
+        off.fill(0);
+        for k in &tris {
+            for &x in k {
+                off[x as usize + 1] += 1;
             }
-            best.unwrap()
+        }
+        for v in 0..nv {
+            off[v + 1] += off[v];
+        }
+        out_e.clear();
+        out_e.resize(off[nv] as usize, (0, 0));
+        fill.copy_from_slice(&off[..nv]);
+        for (t, k) in tris.iter().enumerate() {
+            for j in 0..3 {
+                let a = k[j] as usize;
+                out_e[fill[a] as usize] = (k[(j + 1) % 3], t as u32);
+                fill[a] += 1;
+            }
+        }
+        let e_get = |a: u32, b: u32| -> Option<u32> {
+            out_e[off[a as usize] as usize..off[a as usize + 1] as usize].iter().rev().find(|x| x.0 == b).map(|x| x.1)
         };
-        let height = |b: (u32, u32, u32, f64)| len(cr(b.0, b.1, b.2)) / b.3;
         struct C {
             a: u32,
             b: u32,
@@ -562,15 +603,9 @@ pub fn flip_needles(pos: &[f32], h_max: f64, max_passes: usize) -> Option<Vec<f3
             t: usize,
         }
         let mut cand: Vec<C> = Vec::new();
-        for t in 0..nt {
-            let k = tk(t);
-            if k[0] == k[1] || k[1] == k[2] || k[0] == k[2] {
-                continue;
-            }
-            let b = longest(k);
-            let h = height(b);
-            if h < h_max {
-                cand.push(C { a: b.0, b: b.1, v: b.2, h, t });
+        for (t, n) in nd.iter().enumerate() {
+            if let Some((a, b, v, h)) = *n {
+                cand.push(C { a, b, v, h, t });
             }
         }
         if cand.is_empty() {
@@ -578,8 +613,6 @@ pub fn flip_needles(pos: &[f32], h_max: f64, max_passes: usize) -> Option<Vec<f3
         }
         cand.sort_by(|x, y| x.h.partial_cmp(&y.h).unwrap_or(std::cmp::Ordering::Equal));
         let mut gone = vec![false; nt];
-        let mut n_gone = 0;
-        let mut busy = vec![false; p.len()];
         let mut add: Vec<[u32; 3]> = Vec::new();
         for c in &cand {
             if gone[c.t] || busy[c.a as usize] || busy[c.b as usize] || busy[c.v as usize] {
@@ -591,13 +624,13 @@ pub fn flip_needles(pos: &[f32], h_max: f64, max_passes: usize) -> Option<Vec<f3
             if !(s > 1e-4 && s < 1.0 - 1e-4) {
                 continue;
             }
-            let Some(&u) = e.get(&(c.b, c.a)) else { continue };
+            let Some(u) = e_get(c.b, c.a) else { continue };
             let u = u as usize;
             if gone[u] {
                 continue;
             }
-            let Some(&w) = tk(u).iter().find(|&&x| x != c.a && x != c.b) else { continue };
-            if w == c.v || busy[w as usize] || e.contains_key(&(c.v, w)) || e.contains_key(&(w, c.v)) {
+            let Some(&w) = tris[u].iter().find(|&&x| x != c.a && x != c.b) else { continue };
+            if w == c.v || busy[w as usize] || e_get(c.v, w).is_some() || e_get(w, c.v).is_some() {
                 continue;
             }
             let nu = cr(c.b, c.a, w);
@@ -614,7 +647,6 @@ pub fn flip_needles(pos: &[f32], h_max: f64, max_passes: usize) -> Option<Vec<f3
             }
             gone[c.t] = true;
             gone[u] = true;
-            n_gone += if c.t == u { 1 } else { 2 };
             for x in [c.a, c.b, c.v, w] {
                 busy[x as usize] = true;
             }
@@ -624,22 +656,33 @@ pub fn flip_needles(pos: &[f32], h_max: f64, max_passes: usize) -> Option<Vec<f3
         if add.is_empty() {
             break;
         }
-        let mut out = Vec::with_capacity((nt - n_gone + add.len()) * 9);
-        for t in 0..nt {
-            if !gone[t] {
-                for kk in tk(t) {
-                    emit(&mut out, p[kk as usize]);
-                }
-            }
+        let mut t = 0;
+        tris.retain(|_| {
+            t += 1;
+            !gone[t - 1]
+        });
+        let mut t = 0;
+        nd.retain(|_| {
+            t += 1;
+            !gone[t - 1]
+        });
+        for k in add {
+            nd.push(needle(k));
+            tris.push(k);
         }
-        for k in &add {
-            for &kk in k {
-                emit(&mut out, p[kk as usize]);
-            }
-        }
-        cur = Some(out);
+        busy.fill(false);
+        changed = true;
     }
-    cur
+    if !changed {
+        return None;
+    }
+    let mut out = Vec::with_capacity(tris.len() * 9);
+    for k in &tris {
+        for &kk in k {
+            emit(&mut out, p[kk as usize]);
+        }
+    }
+    Some(out)
 }
 
 // ---------- unfoldFlat ----------
@@ -651,22 +694,46 @@ pub fn flip_needles(pos: &[f32], h_max: f64, max_passes: usize) -> Option<Vec<f3
 /// t и u по краю те же. Только если u и новые треугольники смотрят в одну
 /// сторону (крышка плоская), иначе не трогаем. `None` — нечего чинить.
 /// Порядок перебора — по номерам треугольников, бит в бит с JS
+///
+/// Сетка правится на месте, как в схлопывании: номера вершин — с первого
+/// прохода, выжившие треугольники — в прежнем порядке, новые — в конце
 pub fn unfold_flat(pos: &[f32], max_passes: usize, lock: &Lock) -> Option<Vec<f32>> {
-    let mut cur: Option<Vec<f32>> = None;
+    let m = keyed(pos);
+    let p = &m.p;
+    let nv = p.len();
+    let mut tris: Vec<[u32; 3]> = m.key_at.chunks_exact(3).map(|c| [c[0], c[1], c[2]]).collect();
+    let mut changed = false;
+    // исходящие рёбра вершины (b, t) по возрастанию t; они же — звезда
+    let mut off = vec![0u32; nv + 1];
+    let mut fill: Vec<u32> = vec![0; nv];
+    let mut out_e: Vec<(u32, u32)> = Vec::new();
     for _pass in 0..max_passes {
-        let src: &[f32] = cur.as_deref().unwrap_or(pos);
-        let nt = src.len() / 9;
-        let m = keyed(src);
-        let p = &m.p;
-        let tk = |t: usize| -> [u32; 3] { [m.key_at[t * 3], m.key_at[t * 3 + 1], m.key_at[t * 3 + 2]] };
-        let mut e: FxMap<(u32, u32), u32> = FxMap::default();
-        e.reserve(nt * 3);
-        for t in 0..nt {
-            let k = tk(t);
-            for j in 0..3 {
-                e.insert((k[j], k[(j + 1) % 3]), t as u32);
+        let nt = tris.len();
+        off.fill(0);
+        for k in &tris {
+            for &x in k {
+                off[x as usize + 1] += 1;
             }
         }
+        for v in 0..nv {
+            off[v + 1] += off[v];
+        }
+        out_e.clear();
+        out_e.resize(off[nv] as usize, (0, 0));
+        fill.copy_from_slice(&off[..nv]);
+        for (t, k) in tris.iter().enumerate() {
+            for j in 0..3 {
+                let a = k[j] as usize;
+                out_e[fill[a] as usize] = (k[(j + 1) % 3], t as u32);
+                fill[a] += 1;
+            }
+        }
+        let tris_r = &tris;
+        let tk = |t: usize| -> [u32; 3] { tris_r[t] };
+        // направленное ребро a→b -> последний треугольник (как Map.set в JS)
+        let e_get = |a: u32, b: u32| -> Option<u32> {
+            out_e[off[a as usize] as usize..off[a as usize + 1] as usize].iter().rev().find(|x| x.0 == b).map(|x| x.1)
+        };
         let unit = |a: u32, b: u32, c: u32| -> Option<V3> {
             let pa = p[a as usize];
             let n = cross(sub(p[b as usize], pa), sub(p[c as usize], pa));
@@ -695,8 +762,8 @@ pub fn unfold_flat(pos: &[f32], max_passes: usize, lock: &Lock) -> Option<Vec<f3
                 }
             }
             let (a, b, v) = (k[j0], k[(j0 + 1) % 3], k[(j0 + 2) % 3]);
-            let u = match e.get(&(b, a)) {
-                Some(&u) if u as usize != t && !gone[u as usize] => u as usize,
+            let u = match e_get(b, a) {
+                Some(u) if u as usize != t && !gone[u as usize] => u as usize,
                 _ => continue,
             };
             let ku = tk(u);
@@ -731,12 +798,8 @@ pub fn unfold_flat(pos: &[f32], max_passes: usize, lock: &Lock) -> Option<Vec<f3
         // соседнюю вершину q (ближние первыми, замок линий спрашиваем), если
         // после этого все треугольники звезды смотрят как надо. Контур звезды
         // тот же — форма грани и объём не меняются
-        let mut star: Vec<Vec<u32>> = vec![Vec::new(); p.len()];
-        for t in 0..nt {
-            for x in tk(t) {
-                star[x as usize].push(t as u32);
-            }
-        }
+        // звезда вершины: треугольники по возрастанию, повтор — на каждый угол
+        let star: Vec<u32> = out_e.iter().map(|x| x.1).collect();
         let mut moved: Vec<(u32, u32)> = Vec::new(); // (v, q)
         for t in 0..nt {
             if gone[t] {
@@ -753,7 +816,7 @@ pub fn unfold_flat(pos: &[f32], max_passes: usize, lock: &Lock) -> Option<Vec<f3
             // перевёрнут: загнут хотя бы по двум рёбрам
             let mut folds = 0;
             for j in 0..3 {
-                if let Some(&u) = e.get(&(k[(j + 1) % 3], k[j])) {
+                if let Some(u) = e_get(k[(j + 1) % 3], k[j]) {
                     let ku = tk(u as usize);
                     if let Some(nu) = unit(ku[0], ku[1], ku[2]) {
                         if dot(n0, nu) < -0.98 {
@@ -767,7 +830,7 @@ pub fn unfold_flat(pos: &[f32], max_passes: usize, lock: &Lock) -> Option<Vec<f3
             }
             let rf = [-n0[0], -n0[1], -n0[2]];
             'v: for &v in &k {
-                let sv = &star[v as usize];
+                let sv = &star[off[v as usize] as usize..off[v as usize + 1] as usize];
                 if sv.iter().any(|&s| gone[s as usize] || tk(s as usize).iter().any(|&x| busy[x as usize])) {
                     continue;
                 }
@@ -818,30 +881,32 @@ pub fn unfold_flat(pos: &[f32], max_passes: usize, lock: &Lock) -> Option<Vec<f3
         if add.is_empty() && moved.is_empty() {
             break;
         }
-        let mut to: Vec<u32> = (0..p.len() as u32).collect();
+        let mut to: Vec<u32> = (0..nv as u32).collect();
         for &(v, q) in &moved {
             to[v as usize] = q;
         }
-        let mut out = Vec::with_capacity(src.len());
-        for t in 0..nt {
-            if !gone[t] {
-                let r = tk(t).map(|x| to[x as usize]);
-                if r[0] == r[1] || r[1] == r[2] || r[0] == r[2] {
-                    continue;
-                }
-                for kk in r {
-                    emit(&mut out, p[kk as usize]);
-                }
+        let mut t = 0;
+        tris.retain_mut(|k| {
+            t += 1;
+            if gone[t - 1] {
+                return false;
             }
-        }
-        for k in &add {
-            for &kk in k {
-                emit(&mut out, p[kk as usize]);
-            }
-        }
-        cur = Some(out);
+            *k = k.map(|x| to[x as usize]);
+            !(k[0] == k[1] || k[1] == k[2] || k[0] == k[2])
+        });
+        tris.extend(add);
+        changed = true;
     }
-    cur
+    if !changed {
+        return None;
+    }
+    let mut out = Vec::with_capacity(tris.len() * 9);
+    for k in &tris {
+        for &kk in k {
+            emit(&mut out, p[kk as usize]);
+        }
+    }
+    Some(out)
 }
 
 // ---------- tidySlivers ----------

@@ -13,6 +13,11 @@ description = "Ядро геометрии ZeroCAD на Rust: те же функ
 [dependencies]
 boolmesh = { version = "=0.2.3", default-features = false }
 
+# boolmesh 0.2.3 из vendor/ с нашей правкой (номер обмотки — один луч на
+# кусок тела, остальным вершинам — по рёбрам без пересечений)
+[patch.crates-io]
+boolmesh = { path = "../vendor/boolmesh" }
+
 [lib]
 crate-type = ["cdylib", "rlib"]
 

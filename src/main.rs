@@ -120,6 +120,8 @@ pub fn session_put(tab: &str, data: Vec<u8>) -> u64 {
     let _ = std::fs::create_dir_all("exports");
     let _ = std::fs::write(session_file(), &data);
     *s = Some(Session { seq, tab: tab.to_string(), data });
+    drop(s);
+    agent::notify_session(seq);
     seq
 }
 
@@ -142,7 +144,9 @@ fn session_route(stream: &mut TcpStream, post: bool, query: &str, body: Vec<u8>)
         let _ = std::fs::create_dir_all("exports");
         let _ = std::fs::write(session_file(), &body);
         *s = Some(Session { seq, tab, data: body });
+        drop(s);
         respond(stream, "200 OK", "text/plain; charset=utf-8", &[], seq.to_string().as_bytes());
+        agent::notify_session(seq);
         return;
     }
     match s.as_ref() {

@@ -5988,4 +5988,16 @@ mod tests {
         assert_eq!(s.len(), 24);
         assert!(s.ends_with('Z') && &s[4..5] == "-" && &s[10..11] == "T");
     }
+    #[test]
+    fn the_shelf_rebuilds_from_its_history_without_folds() {
+        // протяжки 7…11 вставляют блок ровно в свой карман: boolmesh оставлял
+        // совпавшие грани плёнкой (8 загибов на блок, 35 на всю полку) —
+        // теперь такую булеву досчитывает точный движок (boolmesh_or_exact)
+        let path = format!("{}/tests/fixtures/bench_shelf.3mf", env!("CARGO_MANIFEST_DIR")).replace(std::path::MAIN_SEPARATOR, "/");
+        let mut d = Doc::empty(0);
+        import_3mf(&mut d, &Json::parse(&format!(r#"{{"path":"{}"}}"#, path)).unwrap()).unwrap();
+        edit_step(&mut d, &Json::parse(r#"{"index":1,"args":{"filament":2}}"#).unwrap()).unwrap();
+        assert_eq!(zc_core::fold_kinds(&d.mesh), (0, 0));
+        assert_eq!((zc_core::open_edge_count(&d.mesh), zc_core::non_manifold_edge_count(&d.mesh)), (0, 0));
+    }
 }

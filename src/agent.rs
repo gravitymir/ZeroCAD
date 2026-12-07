@@ -273,6 +273,10 @@ struct Tab {
     /// страница другой сборки (открыта до пересборки сервера и не умеет
     /// перезагружаться сама): команды ей не шлём — у неё старый код
     stale: bool,
+    /// страница скрыта (свёрнутое окно, фоновая вкладка): Chrome урезает ей
+    /// процессор — `mirror_body` на FINAL шёл 370 с вместо 37. Команды ей
+    /// шлём, только если видимой вкладки нет
+    hidden: bool,
 }
 
 /// Вкладка не ответила за `timeout`, но считает дальше — JS однопоточный, и
@@ -382,9 +386,25 @@ pub fn open_events(mut stream: TcpStream, tab: Option<u64>) {
     if st.inflight.as_ref().is_some_and(|f| f.3 == id) {
         st.inflight = None;
     }
-    st.tabs.push(Tab { id, stream, stale: false });
+    st.tabs.push(Tab { id, stream, stale: false, hidden: false });
     // только что открытая вкладка и есть та, на которую смотрит пользователь
     st.leader = Some(id);
+}
+
+/// Сеанс получил новую версию: сказать вкладкам сразу, по SSE. Опрос сеанса
+/// во вкладке — setInterval, а фоновую вкладку Chrome будит раз в минуту:
+/// правку документа сервера (stress.py, ?headless=1) вкладка видела через
+/// минуту, тест ждал 45 с и падал. Событие SSE доходит и до фоновой
+pub fn notify_session(seq: u64) {
+    let (m, _) = bridge();
+    let mut st = m.lock().unwrap();
+    let frame = format!("event: session
+data: {seq}
+
+");
+    for t in st.tabs.iter_mut() {
+        let _ = t.stream.write_all(frame.as_bytes()).and_then(|_| t.stream.flush());
+    }
 }
 
 /// POST /agent/ack — вкладка получила команду {id} и взялась за неё
@@ -433,10 +453,35 @@ pub fn lead(body: &[u8]) -> bool {
     let (m, _) = bridge();
     let mut st = m.lock().unwrap();
     let id = id as u64;
-    if st.tabs.iter().any(|t| t.id == id && !t.stale) {
+    // {"hidden": true} — вкладку свернули или увели в фон: ведущей она
+    // остаётся, но видимая соседка теперь важнее (см. pick_tab)
+    let hidden = v.get("hidden").and_then(Json::as_bool).unwrap_or(false);
+    let Some(t) = st.tabs.iter_mut().find(|t| t.id == id && !t.stale) else { return true };
+    t.hidden = hidden;
+    if !hidden {
         st.leader = Some(id);
     }
     true
+}
+
+/// Кому слать команду. Ведущая — та, на которую пользователь смотрел
+/// последней; но если она скрыта, а другая вкладка видна, — видимой:
+/// после пересборки сервера все вкладки перезагружаются, и ведущей
+/// становилась последняя подключившаяся, часто фоновая. Скрытых одна —
+/// всё равно ей (другой нет)
+fn pick_tab(st: &Bridge) -> Option<u64> {
+    let tabs: Vec<(u64, bool, bool)> = st.tabs.iter().map(|t| (t.id, t.stale, t.hidden)).collect();
+    pick(st.leader, &tabs)
+}
+
+/// `tabs` — (id, stale, hidden) в порядке подключения
+fn pick(leader: Option<u64>, tabs: &[(u64, bool, bool)]) -> Option<u64> {
+    let live = || tabs.iter().filter(|t| !t.1);
+    let lead = leader.and_then(|l| live().find(|t| t.0 == l));
+    if let Some(&(id, _, false)) = lead {
+        return Some(id);
+    }
+    live().rev().find(|t| !t.2).or(lead).or_else(|| live().last()).map(|t| t.0)
 }
 
 /// Схема команд, вшитая в бинарник (`web/tools.js` — тот же файл, что грузит
@@ -536,11 +581,7 @@ fn call_tab(tool: &str, args: &Json, timeout: Duration) -> Result<Json, String> 
     const ACK_WAIT: Duration = Duration::from_secs(5);
     st.pending.insert(id);
     loop {
-        let Some(&Tab { id: lead_id, .. }) = st
-            .leader
-            .and_then(|l| st.tabs.iter().find(|t| t.id == l && !t.stale))
-            .or_else(|| st.tabs.iter().rev().find(|t| !t.stale))
-        else {
+        let Some(lead_id) = pick_tab(&st) else {
             st.leader = None;
             st.pending.remove(&id);
             if st.tabs.iter().any(|t| t.stale) {
@@ -1046,5 +1087,24 @@ mod tests {
                 "в HELP.md нет команды {name} — запустите python assets/gen_help.py"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod pick_tests {
+    use super::pick;
+
+    #[test]
+    fn commands_go_to_a_visible_tab_before_a_hidden_leader() {
+        // ведущая видна — ей
+        assert_eq!(pick(Some(1), &[(1, false, false), (2, false, false)]), Some(1));
+        // ведущая скрыта, соседка видна — соседке
+        assert_eq!(pick(Some(2), &[(1, false, false), (2, false, true)]), Some(1));
+        // все скрыты — ведущей
+        assert_eq!(pick(Some(1), &[(1, false, true), (2, false, true)]), Some(1));
+        // ведущей нет — последней видимой, старую страницу пропускаем
+        assert_eq!(pick(None, &[(1, false, false), (2, false, true), (3, true, false)]), Some(1));
+        assert_eq!(pick(None, &[(1, false, true), (2, false, true)]), Some(2));
+        assert_eq!(pick(Some(5), &[(1, true, false)]), None);
     }
 }

@@ -15,6 +15,9 @@ zc_core = { path = "core" }
 # выпотрошен автором (апрель 2026), поэтому код 0.4.0 вендорен из git-истории.
 [patch.crates-io]
 core2 = { path = "vendor/core2" }
+# boolmesh 0.2.3 с нашей правкой: номер обмотки — один луч на кусок тела
+# (см. vendor/boolmesh/src/boolean03/kernel03.rs)
+boolmesh = { path = "vendor/boolmesh" }
 
 # BSP-булевы в debug невыносимо медленные; зависимости собираем с оптимизацией,
 # свой код остаётся быстрым в компиляции.

@@ -20,7 +20,26 @@ if '--url' in sys.argv:
     URL = sys.argv[sys.argv.index('--url') + 1]
 
 
+# только читают — после таймаута вкладки их можно спросить ещё раз
+READ_ONLY = {'get_state', 'get_history', 'export_stl', 'get_measurements', 'get_paints'}
+
+
 def call(tool, args, headless):
+    """вкладка ещё занята прошлой командой («is still running» — эта не
+    выполнялась) — ждём и спрашиваем снова; чтение после «did not answer» —
+    тоже. Изменяющий шаг с «did not answer» возвращается как есть"""
+    while True:
+        r = call_once(tool, args, headless)
+        if headless or not isinstance(r, dict):
+            return r
+        e = r.get('error', '')
+        if 'is still running' in e or ('did not answer' in e and tool in READ_ONLY):
+            wait_tab_idle()
+            continue
+        return r
+
+
+def call_once(tool, args, headless):
     body = {'jsonrpc': '2.0', 'id': 1, 'method': 'tools/call', 'params': {'name': tool, 'arguments': args}}
     req = urllib.request.Request(URL + ('?headless=1' if headless else ''), json.dumps(body).encode(),
                                  {'Content-Type': 'application/json'})
@@ -29,6 +48,23 @@ def call(tool, args, headless):
     if r.get('isError'):
         return {'error': text}
     return json.loads(text)
+
+
+def slow_tab(r):
+    """Вкладка не уложилась в срок ответа (фоновая, скрытая или машина под
+    нагрузкой) — это не расхождение геометрии"""
+    e = r.get('error', '') if isinstance(r, dict) else ''
+    return 'did not answer' in e or 'is still running' in e
+
+
+def wait_tab_idle(limit=900):
+    """дождаться, пока вкладка досчитает команду, на которой вышел срок"""
+    t0 = time.time()
+    while time.time() - t0 < limit:
+        if not slow_tab(call_once('get_state', {}, False)):
+            return
+        time.sleep(3)
+    sys.exit('the tab is still busy after %d s' % limit)
 
 
 def stl_of(headless, name):
@@ -798,10 +834,16 @@ CHAINS = [
      ('add_frustum', {'from': [-1.6, 219.7041, 35.8837], 'to': [5.6, 219.7041, 35.8837], 'r1': 3.4, 'r2': 1.2, 'segments': 24, 'operation': 'add'}),
      ('transform_body', {'move': [-0.08, -4.47, 1.28], 'copies': 1}),
      ('get_state', {})],
+    # блок встык в свой карман (заход 59): boolmesh добавил загибов — ядро
+    # досчитывает точным движком; вкладка (wasm) и документ — одна сетка
+    [('import_3mf', {'path': 'tests/fixtures/bench_shelf.3mf'}),
+     ('edit_step', {'index': 1, 'args': {'filament': 2}}),
+     ('get_state', {})],
 ]
 
 fails = 0
 compared = 0
+timeouts = 0
 # сначала все цепочки во вкладке, потом все на сервере: документ пишет общий
 # сеанс, и вкладка, подхватив его посреди своей цепочки, сбросила бы модель и
 # стек отмены (так и было, пока прогоны чередовались)
@@ -813,12 +855,21 @@ for headless in (False, True):
         time.sleep(3)
     # замеры живут поверх new_shape: оставшиеся от прошлой работы сбили бы
     # счёт удалённых в цепочке замеров
+    if not headless:
+        wait_tab_idle()
     call('clear_measurements', {}, headless)
     for k, chain in enumerate(CHAINS):
         seq0 = session_seq()
         rs = []
         for tool, args in chain:
             r = call(tool, args, headless)
+            if not headless and slow_tab(r):
+                # прежде такой шаг шёл в счёт расхождений («1 differ», а STL —
+                # тот же: вкладка досчитала до выгрузки), а следующая команда
+                # падала на «still running»
+                print('chain %d: tab timeout on %s: %s' % (k, tool, r['error'][:200]))
+                wait_tab_idle()
+                r = {'tab_timeout': tool}
             if not headless and r.get('boolean') == 'manifold':
                 sys.exit('the tab computes booleans with Manifold — run zc.boolEngine("boolmesh") in its console first')
             rs.append(tidy(tool, r))
@@ -830,7 +881,16 @@ for k, chain in enumerate(CHAINS):
     if ea != eb:
         fails += 1
         print('chain %d: hard edges, sketches, surfs or paints differ:' % k, json.dumps(ea)[:300], json.dumps(eb)[:300])
+        # первое различие в каждом списке — начало у них часто общее
+        for name, la, lb in zip(('hard', 'sketches', 'surfs', 'paints'), ea, eb):
+            if la != lb:
+                i = next((i for i, (x, y) in enumerate(zip(la, lb)) if x != y), min(len(la), len(lb)))
+                print('  %s: %d vs %d items, first difference at %d:\n    tab    %s\n    server %s' % (
+                    name, len(la), len(lb), i, json.dumps(la[i:i + 2])[:400], json.dumps(lb[i:i + 2])[:400]))
     for i, (x, y) in enumerate(zip(ra, rb)):
+        if 'tab_timeout' in x:
+            timeouts += 1
+            continue
         compared += 1
         if x != y:
             fails += 1
@@ -844,5 +904,5 @@ for k, chain in enumerate(CHAINS):
         fails += 1
         print('chain %d: history differs:\n  tab    %s\n  server %s' % (k, json.dumps(ha)[:600], json.dumps(hb)[:600]))
     print('chain %d: %d steps, STL %d bytes, %s, hard edges %d, sketches %d, surfs %d, paints %d' % (k, len(chain), len(sa), 'same' if sa == sb else 'DIFFERENT', len(ea[0]), len(ea[1]), len(ea[2]), len(ea[3])))
-print('%d comparisons, %d differ' % (compared, fails))
+print('%d comparisons, %d differ' % (compared, fails) + (', %d tab timeouts (step not compared)' % timeouts if timeouts else ''))
 sys.exit(1 if fails else 0)

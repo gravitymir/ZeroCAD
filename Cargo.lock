@@ -50,8 +50,6 @@ checksum = "b588b76d00fde79687d7646a9b5bdf3cc0f655e0bbd080335a95d7e96f3587da"
 [[package]]
 name = "boolmesh"
 version = "0.2.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4f785094b038622ef6fd5865a00570e68394731d56ac1c44b6447287f4e21ef8"
 dependencies = [
  "glam",
 ]

@@ -380,6 +380,71 @@ fn split_pinches(ps: &mut [[f64; 3]], tris: &[[usize; 3]]) -> usize {
     moved
 }
 
+/// Треугольники при вершине по возрастанию номера (повтор — на каждый угол):
+/// смещения и плоский массив, а не `Vec` на вершину в хеш-карте
+struct VertTris {
+    off: Vec<u32>,
+    buf: Vec<u32>,
+}
+impl VertTris {
+    fn new(nv: usize, tris: &[[usize; 3]]) -> VertTris {
+        let mut off = vec![0u32; nv + 1];
+        for t in tris {
+            for &v in t {
+                off[v + 1] += 1;
+            }
+        }
+        for v in 0..nv {
+            off[v + 1] += off[v];
+        }
+        let mut fill: Vec<u32> = off[..nv].to_vec();
+        let mut buf = vec![0u32; off[nv] as usize];
+        for (i, t) in tris.iter().enumerate() {
+            for &v in t {
+                buf[fill[v] as usize] = i as u32;
+                fill[v] += 1;
+            }
+        }
+        VertTris { off, buf }
+    }
+    fn of(&self, v: usize) -> &[u32] {
+        &self.buf[self.off[v] as usize..self.off[v + 1] as usize]
+    }
+}
+
+/// Направленное ребро a→b → треугольник (последний с ним, как `insert` в
+/// хеш-карту): исходящие рёбра по вершинам, поиск — с конца списка
+struct HalfEdges {
+    off: Vec<u32>,
+    buf: Vec<(u32, u32)>,
+}
+impl HalfEdges {
+    fn new(nv: usize, tris: &[[usize; 3]]) -> HalfEdges {
+        let mut off = vec![0u32; nv + 1];
+        for t in tris {
+            for &v in t {
+                off[v + 1] += 1;
+            }
+        }
+        for v in 0..nv {
+            off[v + 1] += off[v];
+        }
+        let mut fill: Vec<u32> = off[..nv].to_vec();
+        let mut buf = vec![(0u32, 0u32); off[nv] as usize];
+        for (i, t) in tris.iter().enumerate() {
+            for e in 0..3 {
+                let a = t[e];
+                buf[fill[a] as usize] = (t[(e + 1) % 3] as u32, i as u32);
+                fill[a] += 1;
+            }
+        }
+        HalfEdges { off, buf }
+    }
+    fn get(&self, a: usize, b: usize) -> Option<usize> {
+        self.buf[self.off[a] as usize..self.off[a + 1] as usize].iter().rev().find(|x| x.0 as usize == b).map(|x| x.1 as usize)
+    }
+}
+
 /// Удвоенная площадь треугольника по координатам f32, как `degenerate` в
 /// cracks.rs: меньше 1e-6 — ядро считает треугольник вырожденным и его
 /// рёбра открытыми.
@@ -475,14 +540,8 @@ fn flip_caps(ps: &[[f64; 3]], tris: &mut Vec<[usize; 3]>) -> usize {
 fn zip_fins(ps: &[[f64; 3]], tris: &mut Vec<[usize; 3]>) -> usize {
     let mut zips = 0;
     for _ in 0..8 {
-        let mut he: FxMap<(usize, usize), usize> = FxMap::default();
-        let mut vt: FxMap<usize, Vec<usize>> = FxMap::default();
-        for (i, t) in tris.iter().enumerate() {
-            for e in 0..3 {
-                he.insert((t[e], t[(e + 1) % 3]), i);
-                vt.entry(t[e]).or_default().push(i);
-            }
-        }
+        let he = HalfEdges::new(ps.len(), tris);
+        let vt = VertTris::new(ps.len(), tris);
         let mut dead = vec![false; tris.len()];
         let mut touched = vec![false; tris.len()];
         let mut ren: FxMap<usize, usize> = FxMap::default();
@@ -494,7 +553,7 @@ fn zip_fins(ps: &[[f64; 3]], tris: &mut Vec<[usize; 3]>) -> usize {
             let t = tris[i];
             for e in 0..3 {
                 let (a, b, c) = (t[e], t[(e + 1) % 3], t[(e + 2) % 3]);
-                let Some(&j) = he.get(&(b, a)) else { continue };
+                let Some(j) = he.get(b, a) else { continue };
                 if j == i || touched[j] || cross32(ps, &tris[j]).1 >= 1e-6 {
                     continue;
                 }
@@ -505,16 +564,18 @@ fn zip_fins(ps: &[[f64; 3]], tris: &mut Vec<[usize; 3]>) -> usize {
                     continue;
                 }
                 // все треугольники вокруг c и d не тронуты в этом проходе
-                let around: Vec<usize> = vt[&c].iter().chain(vt[&d].iter()).copied().collect();
+                let around: Vec<usize> = vt.of(c).iter().chain(vt.of(d).iter()).map(|&x| x as usize).collect();
                 if around.iter().any(|&x| touched[x]) {
                     continue;
                 }
                 if c != d {
                     let nb = |v: usize| {
-                        let mut s: Vec<usize> = vt[&v]
+                        let mut s: Vec<usize> = vt
+                            .of(v)
                             .iter()
-                            .filter(|&&x| x != i && x != j)
-                            .flat_map(|&x| tris[x])
+                            .map(|&x| x as usize)
+                            .filter(|&x| x != i && x != j)
+                            .flat_map(|x| tris[x])
                             .filter(|&w| w != v)
                             .collect();
                         s.sort_unstable();
@@ -565,12 +626,7 @@ fn zip_fins(ps: &[[f64; 3]], tris: &mut Vec<[usize; 3]>) -> usize {
 /// она ближе 0.001 мм к плоскости нового треугольника, а он сам не плоский
 /// и смотрит туда же, куда её веер. Возвращает число убранных точек.
 fn drop_valence3(ps: &[[f64; 3]], tris: &mut Vec<[usize; 3]>) -> usize {
-    let mut vt: FxMap<usize, Vec<usize>> = FxMap::default();
-    for (i, t) in tris.iter().enumerate() {
-        for &v in t {
-            vt.entry(v).or_default().push(i);
-        }
-    }
+    let vt = VertTris::new(ps.len(), tris);
     let mut dead = vec![false; tris.len()];
     let mut add: Vec<[usize; 3]> = Vec::new();
     let mut n = 0;
@@ -579,7 +635,7 @@ fn drop_valence3(ps: &[[f64; 3]], tris: &mut Vec<[usize; 3]>) -> usize {
             continue;
         }
         for &v in &tris[i] {
-            let fan = &vt[&v];
+            let fan: Vec<usize> = vt.of(v).iter().map(|&x| x as usize).collect();
             if fan.len() != 3 || fan.iter().any(|&x| dead[x]) {
                 continue;
             }
@@ -603,7 +659,7 @@ fn drop_valence3(ps: &[[f64; 3]], tris: &mut Vec<[usize; 3]>) -> usize {
                 continue;
             }
             let mut sum = [0.0; 3];
-            for &x in fan {
+            for &x in &fan {
                 let (m, _) = cross32(ps, &tris[x]);
                 for k in 0..3 {
                     sum[k] += m[k];
@@ -617,7 +673,7 @@ fn drop_valence3(ps: &[[f64; 3]], tris: &mut Vec<[usize; 3]>) -> usize {
             if h >= 1e-3 {
                 continue;
             }
-            for &x in fan {
+            for &x in &fan {
                 dead[x] = true;
             }
             add.push(nt);
@@ -652,12 +708,7 @@ fn zip_flat_regions(ps: &[[f64; 3]], tris: &mut Vec<[usize; 3]>) -> usize {
     if !deg.iter().any(|&d| d) {
         return 0;
     }
-    let mut he: FxMap<(usize, usize), usize> = FxMap::default();
-    for (i, t) in tris.iter().enumerate() {
-        for e in 0..3 {
-            he.insert((t[e], t[(e + 1) % 3]), i);
-        }
-    }
+    let he = HalfEdges::new(ps.len(), tris);
     // связные куски плоских треугольников
     let mut comp = vec![usize::MAX; tris.len()];
     let mut regions: Vec<Vec<usize>> = Vec::new();
@@ -673,7 +724,7 @@ fn zip_flat_regions(ps: &[[f64; 3]], tris: &mut Vec<[usize; 3]>) -> usize {
             reg.push(i);
             let t = tris[i];
             for e in 0..3 {
-                if let Some(&j) = he.get(&(t[(e + 1) % 3], t[e])) {
+                if let Some(j) = he.get(t[(e + 1) % 3], t[e]) {
                     if deg[j] && comp[j] == usize::MAX {
                         comp[j] = id;
                         st.push(j);
@@ -696,7 +747,7 @@ fn zip_flat_regions(ps: &[[f64; 3]], tris: &mut Vec<[usize; 3]>) -> usize {
     done
 }
 
-fn zip_one_region(ps: &[[f64; 3]], tris: &mut Vec<[usize; 3]>, reg: &[usize], he: &FxMap<(usize, usize), usize>) -> bool {
+fn zip_one_region(ps: &[[f64; 3]], tris: &mut Vec<[usize; 3]>, reg: &[usize], he: &HalfEdges) -> bool {
     let inreg: std::collections::HashSet<usize> = reg.iter().copied().collect();
     // граница: направленные рёбра куска, у которых сосед снаружи
     let mut next: FxMap<usize, usize> = FxMap::default();
@@ -705,9 +756,9 @@ fn zip_one_region(ps: &[[f64; 3]], tris: &mut Vec<[usize; 3]>, reg: &[usize], he
         let t = tris[i];
         for e in 0..3 {
             let (a, b) = (t[e], t[(e + 1) % 3]);
-            match he.get(&(b, a)) {
-                Some(&j) if inreg.contains(&j) => {}
-                Some(&j) => {
+            match he.get(b, a) {
+                Some(j) if inreg.contains(&j) => {}
+                Some(j) => {
                     if next.insert(a, b).is_some() {
                         return false;
                     }
@@ -848,14 +899,20 @@ fn tidy_flat(ps: &mut [[f64; 3]], tris: &mut Vec<[usize; 3]>) {
         if !tris.iter().any(|t| cross32(ps, t).1 < 1e-6) {
             break;
         }
-        flip_caps(ps, tris);
-        collapse_needles(ps, tris);
-        zip_fins(ps, tris);
-        drop_valence3(ps, tris);
+        let mut n = flip_caps(ps, tris);
+        n += collapse_needles(ps, tris);
+        n += zip_fins(ps, tris);
+        n += drop_valence3(ps, tris);
         for _ in 0..16 {
-            if zip_flat_regions(ps, tris) == 0 {
+            let z = zip_flat_regions(ps, tris);
+            n += z;
+            if z == 0 {
                 break;
             }
+        }
+        // круг ничего не поменял — следующий повторил бы его же вхолостую
+        if n == 0 {
+            break;
         }
     }
     split_pinches(ps, tris);
@@ -914,14 +971,71 @@ pub fn last_bool_engine() -> &'static str {
     if LAST.load(Ordering::Relaxed) == 2 { "boolmesh" } else { "exact" }
 }
 
+fn vol32(p: &[f32]) -> f64 {
+    p.chunks_exact(9)
+        .map(|t| {
+            let f = |i: usize| t[i] as f64;
+            f(0) * (f(4) * f(8) - f(5) * f(7)) - f(1) * (f(3) * f(8) - f(5) * f(6)) + f(2) * (f(3) * f(7) - f(4) * f(6))
+        })
+        .sum::<f64>()
+        / 6.0
+}
+
+/// Больше треугольников у меньшего операнда — точный движок не пробуем
+pub const EXACT_RETRY_MAX_TRIS: usize = 20_000;
+
+/// boolmesh, а если он добавил загибов — точный движок. Грани, совпавшие
+/// встык (блок, вставленный ровно в свой карман: протяжки полки), boolmesh
+/// оставляет двумя телами, касающимися гранью, а `split_pinches` разводит
+/// точки касания на 1 мкм — выходит плёнка: 8 загибов на блок, и ни одна
+/// лечилка её не берёт. Точный движок по правилу совпавших граней
+/// («встречные при объединении исчезают») даёт чистое тело — и верный
+/// объём (полка: 134607.080 + 2268 = 136875.080, boolmesh 136875.012).
+/// Его результат берём, только если он замкнут, загибов в нём меньше, а
+/// объём почти тот же. Загибы входа не в счёт: их булева не добавляла.
+/// `None` — boolmesh вход не взял (считает `mesh_boolean`). Второе —
+/// чем посчитано: "boolmesh" или "exact".
+pub fn boolmesh_or_exact(a: &[f64], b: &[f64], op: Op) -> Option<(Vec<f32>, &'static str)> {
+    let r = manifold_boolean(a, b, op)?;
+    let fr = crate::fold_kinds(&r).0;
+    // Точный движок — только «инструмент против тела»: плёнка встык (блок в
+    // свой карман) — его случай, а два больших тела он считает долго и
+    // впустую. Зеркало FINAL с копией (по 110 тыс. треугольников): 56 с в
+    // отладке, 733 тыс. треугольников, 2053 открытых ребра — отброшено, а
+    // команда во вкладке не укладывалась в 120 с
+    if fr == 0 || a.len().min(b.len()) / 9 > EXACT_RETRY_MAX_TRIS {
+        return Some((r, "boolmesh"));
+    }
+    let f32s = |x: &[f64]| x.iter().map(|&v| v as f32).collect::<Vec<f32>>();
+    let fin = crate::fold_kinds(&f32s(a)).0 + crate::fold_kinds(&f32s(b)).0;
+    if fr <= fin {
+        return Some((r, "boolmesh"));
+    }
+    if let Ok(e) = mesh_boolean(a, b, op) {
+        let (vr, ve) = (vol32(&r), vol32(&e));
+        if !e.is_empty()
+            && crate::open_edge_count(&e) == 0
+            && crate::non_manifold_edge_count(&e) == 0
+            && crate::fold_kinds(&e).0 < fr
+            && (ve - vr).abs() <= 0.05f64.max(vr.abs() * 1e-5)
+        {
+            return Some((e, "exact"));
+        }
+    }
+    Some((r, "boolmesh"))
+}
+
 /// Булева выбранным движком (как exactBool / meshBooleanAuto / solidBoolMesh
-/// во вкладке): boolmesh, отказал — mesh_boolean. Второе — чем посчитано.
+/// во вкладке): boolmesh (с точным движком, если boolmesh добавил загибов),
+/// отказал — mesh_boolean. Второе — чем посчитано.
 pub fn bool_auto(a: &[f64], b: &[f64], op: Op) -> Result<(Vec<f32>, &'static str), NeedJs> {
     LAST.store(1, Ordering::Relaxed);
     if ENGINE.load(Ordering::Relaxed) == 1 {
-        if let Some(v) = manifold_boolean(a, b, op) {
-            LAST.store(2, Ordering::Relaxed);
-            return Ok((v, "boolmesh"));
+        if let Some((v, used)) = boolmesh_or_exact(a, b, op) {
+            if used == "boolmesh" {
+                LAST.store(2, Ordering::Relaxed);
+            }
+            return Ok((v, used));
         }
     }
     mesh_boolean(a, b, op).map(|v| (v, "exact"))

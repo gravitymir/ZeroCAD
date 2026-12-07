@@ -1614,6 +1614,42 @@ def the_shelf_survives_a_mirror_and_a_text():
     assert (d['triangles'], d['volume_mm3'], d['undo_steps']) == (tris, vol, 1), d
 
 
+def call_headless(tool, args=None):
+    """команда документу сервера, мимо вкладки (так ходит stress.py)"""
+    global URL
+    u = URL
+    URL = u + ('&' if '?' in u else '?') + 'headless=1'
+    try:
+        return call(tool, args)
+    finally:
+        URL = u
+
+
+@case
+def a_late_session_load_does_not_replace_the_tab_model():
+    """Баг №6: сервер без вкладки (стресс) меняет общий сеанс, вкладка тут же
+    выполняет свою команду — и опрос сеанса, начатый раньше, через секунды
+    подменял её модель чужой (куб 8000 мм³ становился FINAL, 100983 мм³).
+    Своя правка новее — она и остаётся. Но свободная вкладка чужую правку
+    по-прежнему подхватывает."""
+    FINAL = 'tests/fixtures/bench_final.3mf'
+    for delay in (0, 0.8):
+        call_headless('import_3mf', {'path': FINAL})
+        time.sleep(delay)
+        call('new_shape', {'shape': 'cube', 'size': 40})
+        call('cut_plane', {'point': [0, 0, 5], 'normal': [0, 0, 1]})
+        for _ in range(5):
+            time.sleep(1)
+            near(call('get_state')['volume_mm3'], 8000, 0.01, f'tab model after a late session load (delay {delay} s)')
+    # своя правка ушла на сервер: документ сервера видит куб
+    near(call_headless('get_state')['volume_mm3'], 8000, 0.01, 'server document after the tab push')
+    call_headless('import_3mf', {'path': FINAL})
+    t = time.time()
+    while abs(call('get_state')['volume_mm3'] - 100983.296) > 0.01:
+        assert time.time() - t < 45, 'an idle tab did not pick up the session in 45 s'
+        time.sleep(1)
+
+
 def main():
     global URL
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)

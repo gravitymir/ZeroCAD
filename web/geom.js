@@ -2663,15 +2663,20 @@ function boolmeshBooleanOrNull(aTris, bTris, op){
   let i = 1;
   for(const T of [aTris, bTris]) for(const t of T) for(const v of t){ S[i++] = v.x; S[i++] = v.y; S[i++] = v.z; }
   const len = X.zc_manifold_boolean(op === 'union' ? 0 : op === 'intersect' ? 2 : 1);
-  if(X.zc_stat() !== 0) return null;
+  const st = X.zc_stat();
+  if(st !== 0 && st !== 2) return null;
+  // 2 — boolmesh добавил загибов, и ядро посчитало точным движком
+  // (boolmesh_or_exact: блок встык в свой карман)
+  boolmeshUsedExact = st === 2;
   return new Float32Array(X.memory.buffer, X.zc_out(), len).slice();
 }
+let boolmeshUsedExact = false;
 // Булева выбранным движком: boolmesh или Manifold; null — движок exact или
 // вход не годится, тогда считает meshBoolean. Ставит geomLastEngine
 function engineBooleanOrNull(aTris, bTris, op){
   if(GEOM_BOOL_ENGINE === 'boolmesh'){
     const arr = boolmeshBooleanOrNull(aTris, bTris, op);
-    if(arr){ geomLastEngine = 'boolmesh'; return arr; }
+    if(arr){ geomLastEngine = boolmeshUsedExact ? 'exact' : 'boolmesh'; return arr; }
   } else if(GEOM_BOOL_ENGINE === 'manifold' && manifoldLib){
     const arr = manifoldBooleanOrNull(aTris, bTris, op);
     if(arr){ geomLastEngine = 'manifold'; return arr; }

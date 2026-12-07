@@ -2,7 +2,6 @@
 //! `boundaryLoops` + `closeSliverHoles`, `openEdgeCount`, `healCracks`,
 //! `removeInvertedShells` и весь `healAll` одним вызовом.
 
-use crate::chord::kstr;
 use crate::{cleanup_mesh, heal_coplanar_overlaps, heal_tj_loop, js_hypot3, key_of, weld_vertices, FxMap};
 
 type V3 = [f64; 3];
@@ -15,10 +14,6 @@ fn at(pos: &[f32], o: usize) -> V3 {
 #[inline]
 fn key_at(pos: &[f32], o: usize) -> K {
     key_of(pos[o] as f64, pos[o + 1] as f64, pos[o + 2] as f64)
-}
-#[inline]
-fn ek(a: K, b: K) -> (K, K) {
-    if a <= b { (a, b) } else { (b, a) }
 }
 #[inline]
 fn sub(a: V3, b: V3) -> V3 {
@@ -46,75 +41,146 @@ fn degenerate(pos: &[f32], o: usize) -> bool {
     js_hypot3(uy * vz - uz * vy, uz * vx - ux * vz, ux * vy - uy * vx) < 1e-6
 }
 
-/// `openEdgeCount()`.
-pub fn open_edge_count(pos: &[f32]) -> usize {
-    let mut cnt: FxMap<(K, K), u32> = FxMap::default();
-    for o in (0..pos.len() / 9 * 9).step_by(9) {
-        if degenerate(pos, o) {
-            continue;
+/// Номер вершины у каждого угла (по ключу 0.001), число вершин. Номера — в
+/// порядке первой встречи; дальше рёбра — одно число `ek2`, а не пара ключей
+/// из шести i64 в хеш-карте
+pub(crate) fn corner_ids(pos: &[f32]) -> (Vec<u32>, usize) {
+    let nc = pos.len() / 9 * 3;
+    let mut id: FxMap<K, u32> = FxMap::default();
+    id.reserve(nc / 5);
+    let mut cid = Vec::with_capacity(nc);
+    for c in 0..nc {
+        let nx = id.len() as u32;
+        cid.push(*id.entry(key_at(pos, c * 3)).or_insert(nx));
+    }
+    (cid, id.len())
+}
+#[inline]
+pub(crate) fn ek2(a: u32, b: u32) -> u64 {
+    if a < b { (a as u64) << 32 | b as u64 } else { (b as u64) << 32 | a as u64 }
+}
+/// Порядок строк `kstr(a) < kstr(b)` без строк (как сравнение String в JS):
+/// "x,y,z" по байтам
+pub(crate) fn kstr_lt(a: &K, b: &K) -> bool {
+    let mut ba = [0u8; 64];
+    let mut bb = [0u8; 64];
+    let la = kbytes(a, &mut ba);
+    let lb = kbytes(b, &mut bb);
+    ba[..la] < bb[..lb]
+}
+fn kbytes(k: &K, out: &mut [u8; 64]) -> usize {
+    let mut n = 0;
+    for (i, v) in [k.0, k.1, k.2].into_iter().enumerate() {
+        if i > 0 {
+            out[n] = b',';
+            n += 1;
         }
+        if v < 0 {
+            out[n] = b'-';
+            n += 1;
+        }
+        let mut u = v.unsigned_abs();
+        let start = n;
+        loop {
+            out[n] = b'0' + (u % 10) as u8;
+            n += 1;
+            u /= 10;
+            if u == 0 {
+                break;
+            }
+        }
+        out[start..n].reverse();
+    }
+    n
+}
+
+/// Счёт рёбер: (на невырожденных треугольниках, на всех). Вершины —
+/// номерами по ключу, ребро — одно число, одна карта: прежде у каждого
+/// подсчёта была своя карта с ключом из шести i64 (на 200 тыс. треугольников
+/// — по 0.2 с, а зовут их после каждого шага чистки)
+pub(crate) fn edge_counts(pos: &[f32]) -> FxMap<u64, (u32, u32)> {
+    let n = pos.len() / 9;
+    let mut id: FxMap<K, u32> = FxMap::default();
+    id.reserve(n / 2);
+    let mut cnt: FxMap<u64, (u32, u32)> = FxMap::default();
+    cnt.reserve(n * 3 / 2);
+    for t in 0..n {
+        let o = t * 9;
+        let dg = degenerate(pos, o);
+        let k: [u32; 3] = std::array::from_fn(|j| {
+            let nx = id.len() as u32;
+            *id.entry(key_at(pos, o + j * 3)).or_insert(nx)
+        });
         for e in 0..3 {
-            let (k1, k2) = (key_at(pos, o + e * 3), key_at(pos, o + ((e + 1) % 3) * 3));
+            let (k1, k2) = (k[e], k[(e + 1) % 3]);
             if k1 == k2 {
                 continue;
             }
-            *cnt.entry(ek(k1, k2)).or_insert(0) += 1;
+            let ek = if k1 < k2 { (k1 as u64) << 32 | k2 as u64 } else { (k2 as u64) << 32 | k1 as u64 };
+            let c = cnt.entry(ek).or_insert((0, 0));
+            c.1 += 1;
+            if !dg {
+                c.0 += 1;
+            }
         }
     }
-    cnt.values().filter(|&&c| c == 1).count()
+    cnt
+}
+
+/// `openEdgeCount()`.
+pub fn open_edge_count(pos: &[f32]) -> usize {
+    edge_counts(pos).values().filter(|c| c.0 == 1).count()
 }
 
 /// `nonManifoldEdgeCount()`: рёбра на трёх и больше треугольниках
 /// (вырожденные треугольники здесь считаются, в отличие от открытых рёбер).
 pub fn non_manifold_edge_count(pos: &[f32]) -> usize {
-    let mut cnt: FxMap<(K, K), u32> = FxMap::default();
-    for o in (0..pos.len() / 9 * 9).step_by(9) {
-        for e in 0..3 {
-            let (k1, k2) = (key_at(pos, o + e * 3), key_at(pos, o + ((e + 1) % 3) * 3));
-            if k1 == k2 {
-                continue;
-            }
-            *cnt.entry(ek(k1, k2)).or_insert(0) += 1;
-        }
-    }
-    cnt.values().filter(|&&c| c > 2).count()
+    edge_counts(pos).values().filter(|c| c.1 > 2).count()
 }
 
 /// `weldOpenVertices(eps)`: (сетка или `None`, число сведённых вершин).
 pub fn weld_open_vertices(pos: &[f32], eps: f64) -> (Option<Vec<f32>>, usize) {
-    // рёбра в порядке первой встречи: (меньший ключ-строка, больший, счёт)
-    let mut eidx: FxMap<(K, K), usize> = FxMap::default();
-    let mut edges: Vec<(K, K, u32)> = Vec::new();
-    let mut ends: FxMap<K, V3> = FxMap::default();
+    // рёбра в порядке первой встречи: (концы как встретились, счёт); порядок
+    // концов по строке ключа нужен только открытым рёбрам — считаем для них
+    let (cid, nv) = corner_ids(pos);
+    let mut eidx: FxMap<u64, u32> = FxMap::default();
+    eidx.reserve(pos.len() / 6);
+    let mut edges: Vec<(u32, u32, u32)> = Vec::new();
+    // концы: координата последней записи (вершина -> угол)
+    let mut ends: Vec<u32> = vec![u32::MAX; nv];
     for o in (0..pos.len() / 9 * 9).step_by(9) {
         if degenerate(pos, o) {
             continue;
         }
+        let c0 = o / 3;
         for e in 0..3 {
-            let (o1, o2) = (o + e * 3, o + ((e + 1) % 3) * 3);
-            let (k1, k2) = (key_at(pos, o1), key_at(pos, o2));
+            let (c1, c2) = (c0 + e, c0 + (e + 1) % 3);
+            let (k1, k2) = (cid[c1], cid[c2]);
             if k1 == k2 {
                 continue;
             }
-            let i = *eidx.entry(ek(k1, k2)).or_insert_with(|| {
-                let (a, b) = if kstr(&k1) < kstr(&k2) { (k1, k2) } else { (k2, k1) };
-                edges.push((a, b, 0));
-                edges.len() - 1
+            let i = *eidx.entry(ek2(k1, k2)).or_insert_with(|| {
+                edges.push((k1, k2, 0));
+                edges.len() as u32 - 1
             });
-            edges[i].2 += 1;
-            ends.insert(k1, at(pos, o1));
-            ends.insert(k2, at(pos, o2));
+            edges[i as usize].2 += 1;
+            ends[k1 as usize] = c1 as u32;
+            ends[k2 as usize] = c2 as u32;
         }
     }
-    let mut oidx: FxMap<K, ()> = FxMap::default();
-    let mut open: Vec<(K, V3)> = Vec::new();
-    for &(a, b, c) in &edges {
+    drop(eidx);
+    let kk = |v: u32| key_at(pos, ends[v as usize] as usize * 3);
+    let mut oseen = vec![false; nv];
+    let mut open: Vec<(u32, V3)> = Vec::new();
+    for &(k1, k2, c) in &edges {
         if c != 1 {
             continue;
         }
+        let (a, b) = if kstr_lt(&kk(k1), &kk(k2)) { (k1, k2) } else { (k2, k1) };
         for k in [a, b] {
-            if oidx.insert(k, ()).is_none() {
-                open.push((k, ends[&k]));
+            if !oseen[k as usize] {
+                oseen[k as usize] = true;
+                open.push((k, at(pos, ends[k as usize] as usize * 3)));
             }
         }
     }
@@ -122,7 +188,7 @@ pub fn weld_open_vertices(pos: &[f32], eps: f64) -> (Option<Vec<f32>>, usize) {
         return (None, 0);
     }
     let mut grid: FxMap<K, Vec<V3>> = FxMap::default();
-    let mut target: FxMap<K, V3> = FxMap::default();
+    let mut target: FxMap<u32, V3> = FxMap::default();
     for &(k, p) in &open {
         let (ci, cj, ck) = (fl(p[0] / eps), fl(p[1] / eps), fl(p[2] / eps));
         let mut hit: Option<V3> = None;
@@ -150,9 +216,14 @@ pub fn weld_open_vertices(pos: &[f32], eps: f64) -> (Option<Vec<f32>>, usize) {
     if target.is_empty() {
         return (None, 0);
     }
+    let mut tg: Vec<Option<V3>> = vec![None; nv];
+    for (&k, &t) in &target {
+        tg[k as usize] = Some(t);
+    }
     let mut out = pos.to_vec();
-    for i in (0..out.len() / 3 * 3).step_by(3) {
-        if let Some(t) = target.get(&key_at(&out, i)) {
+    for (c, &v) in cid.iter().enumerate() {
+        if let Some(t) = tg[v as usize] {
+            let i = c * 3;
             out[i] = t[0] as f32;
             out[i + 1] = t[1] as f32;
             out[i + 2] = t[2] as f32;
@@ -164,10 +235,12 @@ pub fn weld_open_vertices(pos: &[f32], eps: f64) -> (Option<Vec<f32>>, usize) {
 /// `dropFlapSlivers()`: лоскут-игла на ребре с тремя треугольниками.
 pub fn drop_flap_slivers(pos: &[f32]) -> Option<Vec<f32>> {
     let n_t = pos.len() / 9;
-    let mut cnt: FxMap<(K, K), u32> = FxMap::default();
+    let (cid, _) = corner_ids(pos);
+    let mut cnt: FxMap<u64, u32> = FxMap::default();
+    cnt.reserve(n_t * 3 / 2);
     for t in 0..n_t {
         for e in 0..3 {
-            *cnt.entry(ek(key_at(pos, t * 9 + e * 3), key_at(pos, t * 9 + ((e + 1) % 3) * 3))).or_insert(0) += 1;
+            *cnt.entry(ek2(cid[t * 3 + e], cid[t * 3 + (e + 1) % 3])).or_insert(0) += 1;
         }
     }
     let mut keep = Vec::with_capacity(pos.len());
@@ -184,10 +257,10 @@ pub fn drop_flap_slivers(pos: &[f32]) -> Option<Vec<f32>> {
             }
         }
         let h = if lm > 1e-9 { len(cross(sub(p(1), p(0)), sub(p(2), p(0)))) / lm } else { 0.0 };
-        let ka = key_at(pos, o + e0 * 3);
-        let kb = key_at(pos, o + ((e0 + 1) % 3) * 3);
-        let kc = key_at(pos, o + ((e0 + 2) % 3) * 3);
-        let c = |a: K, b: K| cnt.get(&ek(a, b)).copied().unwrap_or(0);
+        let ka = cid[t * 3 + e0];
+        let kb = cid[t * 3 + (e0 + 1) % 3];
+        let kc = cid[t * 3 + (e0 + 2) % 3];
+        let c = |a: u32, b: u32| cnt.get(&ek2(a, b)).copied().unwrap_or(0);
         if h < 0.02 && c(ka, kb) >= 3 && c(kb, kc) == 1 && c(kc, ka) == 1 {
             dropped += 1;
             continue;
@@ -201,54 +274,63 @@ pub fn drop_flap_slivers(pos: &[f32]) -> Option<Vec<f32>> {
 pub fn boundary_loops(pos: &[f32]) -> Vec<Vec<V3>> {
     struct Seen {
         n: u32,
-        a: K,
-        b: K,
-        pb: V3,
+        a: u32,
+        b: u32,
+        ob: u32, // угол конца b — его координата
     }
-    let mut sidx: FxMap<(K, K), usize> = FxMap::default();
+    let (cid, nv) = corner_ids(pos);
+    let mut sidx: FxMap<u64, u32> = FxMap::default();
+    sidx.reserve(pos.len() / 6);
     let mut seen: Vec<Seen> = Vec::new();
     for t in 0..pos.len() / 9 {
         for e in 0..3 {
-            let (o1, o2) = (t * 9 + e * 3, t * 9 + ((e + 1) % 3) * 3);
-            let (k1, k2) = (key_at(pos, o1), key_at(pos, o2));
-            match sidx.get(&ek(k1, k2)) {
-                Some(&i) => seen[i].n += 1,
-                None => {
-                    sidx.insert(ek(k1, k2), seen.len());
-                    seen.push(Seen { n: 1, a: k1, b: k2, pb: at(pos, o2) });
+            let (c1, c2) = (t * 3 + e, t * 3 + (e + 1) % 3);
+            let (k1, k2) = (cid[c1], cid[c2]);
+            match sidx.entry(ek2(k1, k2)) {
+                std::collections::hash_map::Entry::Occupied(o) => seen[*o.get() as usize].n += 1,
+                std::collections::hash_map::Entry::Vacant(v) => {
+                    v.insert(seen.len() as u32);
+                    seen.push(Seen { n: 1, a: k1, b: k2, ob: c2 as u32 });
                 }
             }
         }
     }
+    drop(sidx);
     // nxt: ключ -> (откуда, куда); повтор ключа меняет значение, не место
-    let mut nidx: FxMap<K, usize> = FxMap::default();
-    let mut nxt: Vec<(K, V3, K)> = Vec::new();
+    const NO: u32 = u32::MAX;
+    let mut nidx: Vec<u32> = vec![NO; nv];
+    let mut nxt: Vec<(u32, V3, u32)> = Vec::new();
     for r in &seen {
         if r.n != 1 {
             continue;
         }
-        match nidx.get(&r.b) {
-            Some(&i) => nxt[i] = (r.b, r.pb, r.a),
-            None => {
-                nidx.insert(r.b, nxt.len());
-                nxt.push((r.b, r.pb, r.a));
+        let rec = (r.b, at(pos, r.ob as usize * 3), r.a);
+        match nidx[r.b as usize] {
+            NO => {
+                nidx[r.b as usize] = nxt.len() as u32;
+                nxt.push(rec);
             }
+            i => nxt[i as usize] = rec,
         }
     }
     let mut loops = Vec::new();
-    let mut used: FxMap<K, ()> = FxMap::default();
+    let mut used = vec![false; nv];
     for &(k0, _, _) in &nxt {
-        if used.contains_key(&k0) {
+        if used[k0 as usize] {
             continue;
         }
         let mut lp: Vec<V3> = Vec::new();
         let mut k = k0;
         loop {
-            let Some(&i) = nidx.get(&k) else { break };
-            if used.contains_key(&k) {
+            let i = nidx[k as usize];
+            if i == NO {
                 break;
             }
-            used.insert(k, ());
+            let i = i as usize;
+            if used[k as usize] {
+                break;
+            }
+            used[k as usize] = true;
             lp.push(nxt[i].1);
             k = nxt[i].2;
             if k == k0 {
@@ -370,10 +452,12 @@ pub fn remove_inverted_shells(pos: &[f32]) -> Option<Vec<f32>> {
         }
         i
     }
-    let mut emap: FxMap<(K, K), usize> = FxMap::default();
+    let (cid, _) = corner_ids(pos);
+    let mut emap: FxMap<u64, usize> = FxMap::default();
+    emap.reserve(n_t * 3 / 2);
     for t in 0..n_t {
         for e in 0..3 {
-            let k = ek(key_at(pos, t * 9 + e * 3), key_at(pos, t * 9 + ((e + 1) % 3) * 3));
+            let k = ek2(cid[t * 3 + e], cid[t * 3 + (e + 1) % 3]);
             match emap.get(&k) {
                 Some(&prev) => {
                     let a = find(&mut parent, prev);

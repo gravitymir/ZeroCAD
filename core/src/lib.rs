@@ -33,7 +33,7 @@ pub mod jsmath;
 pub mod jspow;
 pub use boolean::{mesh_boolean, NeedJs, Op};
 mod manifold_bool;
-pub use manifold_bool::{bool_auto, bool_engine, last_bool_engine, manifold_boolean, set_bool_engine};
+pub use manifold_bool::{bool_auto, bool_engine, boolmesh_or_exact, last_bool_engine, manifold_boolean, set_bool_engine};
 mod chord;
 pub use chord::js_hypot2;
 mod earcut;
@@ -286,16 +286,25 @@ pub fn heal_t_junctions(pos: &[f32]) -> Option<Vec<f32>> {
 /// < 1e-6 или две вершины с одним ключом) и пары «тот же треугольник в
 /// обратном обходе» (грань и её изнанка). `None` — выбрасывать нечего.
 pub fn cleanup_mesh(pos: &[f32]) -> Option<Vec<f32>> {
-    type K = (i64, i64, i64);
+    // вершины — номерами по ключу (равны номера ⇔ равны ключи)
+    type K = u32;
     let n_t = pos.len() / 9;
+    let (cid, _) = cracks::corner_ids(pos);
     let mut drop = vec![false; n_t];
-    // группа — один и тот же набор трёх ключей; внутри — по порядку треугольников
-    let mut groups: FxMap<[K; 3], Vec<(usize, [K; 3])>> = FxMap::default();
-    groups.reserve(n_t);
+    // группа — один и тот же набор трёх ключей; внутри — по порядку
+    // треугольников. Группы — списки через «следующий в группе», а не Vec на
+    // группу: на 200 тыс. треугольников это 200 тыс. выделений памяти за вызов
+    let mut gid: FxMap<[K; 3], u32> = FxMap::default();
+    gid.reserve(n_t);
+    let mut head: Vec<u32> = Vec::new();
+    let mut tail: Vec<u32> = Vec::new();
+    let mut glen: Vec<u32> = Vec::new();
+    let mut next = vec![u32::MAX; n_t];
+    let mut tk: Vec<[K; 3]> = vec![[0; 3]; n_t];
     for t in 0..n_t {
         let o = t * 9;
         let p = |j: usize| pos[o + j] as f64;
-        let k = [key_of(p(0), p(1), p(2)), key_of(p(3), p(4), p(5)), key_of(p(6), p(7), p(8))];
+        let k = [cid[t * 3], cid[t * 3 + 1], cid[t * 3 + 2]];
         let (ux, uy, uz) = (p(3) - p(0), p(4) - p(1), p(5) - p(2));
         let (vx, vy, vz) = (p(6) - p(0), p(7) - p(1), p(8) - p(2));
         let ar = js_hypot3(uy * vz - uz * vy, uz * vx - ux * vz, ux * vy - uy * vx);
@@ -303,31 +312,50 @@ pub fn cleanup_mesh(pos: &[f32]) -> Option<Vec<f32>> {
             drop[t] = true;
             continue;
         }
+        tk[t] = k;
         let mut sk = k;
         sk.sort();
-        groups.entry(sk).or_default().push((t, k));
+        let ng = head.len() as u32;
+        let g = *gid.entry(sk).or_insert(ng) as usize;
+        if g == head.len() {
+            head.push(t as u32);
+            tail.push(t as u32);
+            glen.push(1);
+        } else {
+            next[tail[g] as usize] = t as u32;
+            tail[g] = t as u32;
+            glen[g] += 1;
+        }
     }
+    std::mem::drop(gid);
     // b — та же тройка, что a, в обратном обходе?
     let opposite = |a: &[K; 3], b: &[K; 3]| {
         let r = [b[2], b[1], b[0]];
         (0..3).any(|s| r[s] == a[0] && r[(s + 1) % 3] == a[1] && r[(s + 2) % 3] == a[2])
     };
     // треугольник — ровно в одной группе, поэтому порядок групп не важен
-    for a in groups.values() {
-        if a.len() < 2 {
+    let mut a: Vec<usize> = Vec::new();
+    for g in 0..head.len() {
+        if glen[g] < 2 {
             continue;
         }
+        a.clear();
+        let mut t = head[g];
+        while t != u32::MAX {
+            a.push(t as usize);
+            t = next[t as usize];
+        }
         for i in 0..a.len() {
-            if drop[a[i].0] {
+            if drop[a[i]] {
                 continue;
             }
             for j in i + 1..a.len() {
-                if drop[a[j].0] {
+                if drop[a[j]] {
                     continue;
                 }
-                if opposite(&a[i].1, &a[j].1) {
-                    drop[a[i].0] = true;
-                    drop[a[j].0] = true;
+                if opposite(&tk[a[i]], &tk[a[j]]) {
+                    drop[a[i]] = true;
+                    drop[a[j]] = true;
                     break;
                 }
             }
@@ -349,22 +377,400 @@ pub fn cleanup_mesh(pos: &[f32]) -> Option<Vec<f32>> {
 /// if(длина та же) break; }` — целиком здесь, без копирования сетки туда и
 /// обратно на каждом проходе. `None` — сетка не менялась.
 pub fn heal_tj_loop(pos: &[f32], max_iter: usize) -> Option<Vec<f32>> {
-    let mut cur: Option<Vec<f32>> = None;
-    for _ in 0..max_iter {
-        let now: &[f32] = cur.as_deref().unwrap_or(pos);
-        let len0 = now.len();
-        let mut next = cleanup_mesh(now);
-        if let Some(v) = heal_t_junctions(next.as_deref().unwrap_or(now)) {
-            next = Some(v);
+    TjLoop::new(pos).run(max_iter)
+}
+
+/// Тот же цикл `cleanup_mesh` + `heal_t_junctions`, но без пересборки на
+/// каждом проходе (прежде — ключи всех углов, карты рёбер и групп заново, а
+/// проходов на крупной сетке 5…10). Номера вершин — один раз: новые углы —
+/// копии старых, ключи те же. Счёт рёбер ведётся на ходу. Чистка после
+/// первой смотрит только новые треугольники и группы, куда они попали:
+/// после чистки в группе нет пары «грань — изнанка», новая пара может быть
+/// только с новым треугольником. Выход тот же бит в бит, что у цепочки
+/// функций.
+struct TjLoop {
+    buf: Vec<f32>,       // углы всех треугольников, когда-либо бывших (по 9)
+    cid: Vec<u32>,       // номер вершины угла
+    tris: Vec<u32>,      // текущие треугольники: номер слота в buf, по порядку
+    alive: Vec<bool>,    // по слоту
+    nv: usize,
+    cnt: FxMap<u64, i32>,
+    groups: FxMap<[u32; 3], u32>, // отсортированная тройка -> голова списка
+    gnext: Vec<u32>,     // по слоту: следующий в группе
+    gkey: Vec<[u32; 3]>, // по слоту: ключ группы (у вырожденных не нужен)
+    fresh: Vec<u32>,     // слоты, появившиеся после прошлой чистки
+    first: bool,
+    // корзины вершин (шаг 1 мм) живут между проходами: координата вершины —
+    // по последнему вхождению и меняется редко; вершины без треугольников
+    // остаются в корзинах, их отсекает v_first = MAX
+    vx: Vec<f64>,
+    vcell: Vec<Option<(i64, i64, i64)>>,
+    grid: FxMap<(i64, i64, i64), Vec<u32>>,
+    grid_ok: bool,
+    // у какой-то вершины углы с разными координатами (в пределах ключа):
+    // тогда её координата зависит от порядка и пересчитывается на каждом
+    // проходе; новые углы — копии старых, так что «у всех одинаковые»
+    // сохраняется
+    mixed: bool,
+    bnd: Vec<bool>,    // конец ребра, бывшего граничным (с запасом)
+    v_first: Vec<u64>, // первое вхождение вершины (номер угла в порядке tris)
+    vf_ok: bool,
+    seen: Vec<u32>,
+    search: u32,
+}
+
+impl TjLoop {
+    fn new(pos: &[f32]) -> TjLoop {
+        let n = pos.len() / 9;
+        let (cid, nv) = crate::cracks::corner_ids(pos);
+        let mut c0 = vec![u32::MAX; nv];
+        let mut mixed = false;
+        for (c, &v) in cid.iter().enumerate() {
+            let f = &mut c0[v as usize];
+            if *f == u32::MAX {
+                *f = c as u32;
+            } else if pos[c * 3..c * 3 + 3] != pos[*f as usize * 3..*f as usize * 3 + 3] {
+                mixed = true;
+                break;
+            }
         }
-        if let Some(v) = next {
-            cur = Some(v);
-        }
-        if cur.as_deref().unwrap_or(pos).len() == len0 {
-            break;
+        TjLoop {
+            buf: pos[..n * 9].to_vec(),
+            cid,
+            tris: (0..n as u32).collect(),
+            alive: vec![true; n],
+            nv,
+            cnt: FxMap::default(),
+            groups: FxMap::default(),
+            gnext: vec![u32::MAX; n],
+            gkey: vec![[0; 3]; n],
+            fresh: Vec::new(),
+            first: true,
+            vx: vec![f64::NAN; nv * 3],
+            vcell: vec![None; nv],
+            grid: FxMap::default(),
+            grid_ok: false,
+            mixed,
+            bnd: vec![false; nv],
+            v_first: vec![u64::MAX; nv],
+            vf_ok: false,
+            seen: vec![u32::MAX; nv],
+            search: 0,
         }
     }
-    cur
+    #[inline]
+    fn ek(&self, i: u32, j: u32) -> u64 {
+        crate::cracks::ek2(i, j)
+    }
+    fn bump(&mut self, s: u32, d: i32) {
+        let c = s as usize * 3;
+        for e in 0..3 {
+            let k = self.ek(self.cid[c + e], self.cid[c + (e + 1) % 3]);
+            let n = self.cnt.get(&k).copied().unwrap_or(0) + d;
+            if n != 0 { self.cnt.insert(k, n); } else { self.cnt.remove(&k); }
+            if n == 1 {
+                self.bnd[(k >> 32) as usize] = true;
+                self.bnd[(k & 0xffff_ffff) as usize] = true;
+            }
+        }
+    }
+    fn degenerate(&self, s: u32) -> bool {
+        let o = s as usize * 9;
+        let c = s as usize * 3;
+        let (i, j, k) = (self.cid[c], self.cid[c + 1], self.cid[c + 2]);
+        if i == j || j == k || i == k {
+            return true;
+        }
+        let p = |q: usize| self.buf[o + q] as f64;
+        let (ux, uy, uz) = (p(3) - p(0), p(4) - p(1), p(5) - p(2));
+        let (vx, vy, vz) = (p(6) - p(0), p(7) - p(1), p(8) - p(2));
+        js_hypot3(uy * vz - uz * vy, uz * vx - ux * vz, ux * vy - uy * vx) < 1e-6
+    }
+    fn group_add(&mut self, s: u32) {
+        let c = s as usize * 3;
+        let mut k = [self.cid[c], self.cid[c + 1], self.cid[c + 2]];
+        k.sort();
+        self.gkey[s as usize] = k;
+        let h = self.groups.entry(k).or_insert(u32::MAX);
+        self.gnext[s as usize] = *h;
+        *h = s;
+    }
+    /// `cleanup_mesh`; true — что-то выброшено
+    fn cleanup(&mut self) -> bool {
+        let mut drop: Vec<u32> = Vec::new();
+        let mut dirty: Vec<[u32; 3]> = Vec::new();
+        let cand: Vec<u32> = if self.first { self.tris.clone() } else { std::mem::take(&mut self.fresh) };
+        for &s in &cand {
+            if !self.alive[s as usize] {
+                continue;
+            }
+            if self.degenerate(s) {
+                drop.push(s);
+                continue;
+            }
+            self.group_add(s);
+            dirty.push(self.gkey[s as usize]);
+        }
+        let mut gone: FxMap<u32, ()> = FxMap::default();
+        for &s in &drop {
+            gone.insert(s, ());
+        }
+        dirty.sort_unstable();
+        dirty.dedup();
+        // место в текущем порядке
+        let mut rank: Vec<u32> = Vec::new();
+        let opposite = |a: [u32; 3], b: [u32; 3]| {
+            let r = [b[2], b[1], b[0]];
+            (0..3).any(|s| r[s] == a[0] && r[(s + 1) % 3] == a[1] && r[(s + 2) % 3] == a[2])
+        };
+        let mut mem: Vec<u32> = Vec::new();
+        for g in dirty {
+            mem.clear();
+            let mut s = self.groups[&g];
+            while s != u32::MAX {
+                if self.alive[s as usize] && !gone.contains_key(&s) {
+                    mem.push(s);
+                }
+                s = self.gnext[s as usize];
+            }
+            if mem.len() < 2 {
+                continue;
+            }
+            if rank.is_empty() {
+                rank = vec![u32::MAX; self.alive.len()];
+                for (i, &s) in self.tris.iter().enumerate() {
+                    rank[s as usize] = i as u32;
+                }
+            }
+            mem.sort_unstable_by_key(|&s| rank[s as usize]);
+            let tk = |s: u32| {
+                let c = s as usize * 3;
+                [self.cid[c], self.cid[c + 1], self.cid[c + 2]]
+            };
+            let mut dd = vec![false; mem.len()];
+            for i in 0..mem.len() {
+                if dd[i] {
+                    continue;
+                }
+                for j in i + 1..mem.len() {
+                    if dd[j] {
+                        continue;
+                    }
+                    if opposite(tk(mem[i]), tk(mem[j])) {
+                        dd[i] = true;
+                        dd[j] = true;
+                        break;
+                    }
+                }
+            }
+            for i in 0..mem.len() {
+                if dd[i] {
+                    drop.push(mem[i]);
+                    gone.insert(mem[i], ());
+                }
+            }
+        }
+        if self.first {
+            // счёт рёбер — по всем, затем минус выброшенные
+            self.first = false;
+            for &s in &self.tris {
+                let c = s as usize * 3;
+                for e in 0..3 {
+                    let k = crate::cracks::ek2(self.cid[c + e], self.cid[c + (e + 1) % 3]);
+                    *self.cnt.entry(k).or_insert(0) += 1;
+                }
+            }
+            for (&k, &n) in &self.cnt {
+                if n == 1 {
+                    self.bnd[(k >> 32) as usize] = true;
+                    self.bnd[(k & 0xffff_ffff) as usize] = true;
+                }
+            }
+        }
+        if drop.is_empty() {
+            return false;
+        }
+        for &s in &drop {
+            self.alive[s as usize] = false;
+            self.bump(s, -1);
+        }
+        self.vf_ok = false;
+        let alive = &self.alive;
+        self.tris.retain(|&s| alive[s as usize]);
+        true
+    }
+    /// `heal_t_junctions`; число делений
+    fn tjunc(&mut self) -> usize {
+        let nv = self.nv;
+        // координаты вершины — по последнему вхождению
+        if !self.grid_ok || self.mixed {
+            self.grid_ok = true;
+            let mut v_last = vec![u32::MAX; nv];
+            for &s in &self.tris {
+                for j in 0..3 {
+                    v_last[self.cid[s as usize * 3 + j] as usize] = s * 3 + j as u32;
+                }
+            }
+            for i in 0..nv {
+                if v_last[i] == u32::MAX {
+                    continue;
+                }
+                let o = v_last[i] as usize * 3;
+                let p = [self.buf[o] as f64, self.buf[o + 1] as f64, self.buf[o + 2] as f64];
+                if self.vcell[i].is_some() && p[0] == self.vx[i * 3] && p[1] == self.vx[i * 3 + 1] && p[2] == self.vx[i * 3 + 2] {
+                    continue;
+                }
+                self.vx[i * 3..i * 3 + 3].copy_from_slice(&p);
+                let k = (p[0].floor() as i64, p[1].floor() as i64, p[2].floor() as i64);
+                if self.vcell[i] == Some(k) {
+                    continue;
+                }
+                if let Some(old) = self.vcell[i] {
+                    let l = self.grid.get_mut(&old).unwrap();
+                    let at = l.iter().position(|&x| x == i as u32).unwrap();
+                    l.swap_remove(at);
+                }
+                self.grid.entry(k).or_default().push(i as u32);
+                self.vcell[i] = Some(k);
+            }
+        }
+        let mut bnd = std::mem::take(&mut self.bnd);
+        let mut v_first = std::mem::take(&mut self.v_first);
+        let mut seen = std::mem::take(&mut self.seen);
+        let mut search = self.search;
+        let refirst = |tris: &[u32], cid: &[u32], v_first: &mut Vec<u64>| {
+            v_first.fill(u64::MAX);
+            let mut cc = 0u64;
+            for &s in tris {
+                for j in 0..3 {
+                    let i = cid[s as usize * 3 + j] as usize;
+                    if cc < v_first[i] { v_first[i] = cc; }
+                    cc += 1;
+                }
+            }
+        };
+        if !self.vf_ok {
+            refirst(&self.tris, &self.cid, &mut v_first);
+            self.vf_ok = true;
+        }
+        let mut splits = 0;
+        let mut t = 0usize;
+        while splits < 16 && t < self.tris.len() {
+            let mut hit: Option<(usize, u32)> = None;
+            while t < self.tris.len() {
+                let s = self.tris[t] as usize;
+                for e in 0..3 {
+                    let i1 = self.cid[s * 3 + e];
+                    let i2 = self.cid[s * 3 + (e + 1) % 3];
+                    if !(bnd[i1 as usize] && bnd[i2 as usize]) || self.cnt.get(&self.ek(i1, i2)).copied() != Some(1) {
+                        continue;
+                    }
+                    let o1 = s * 9 + e * 3;
+                    let o2 = s * 9 + ((e + 1) % 3) * 3;
+                    let b = &self.buf;
+                    let pa = [b[o1] as f64, b[o1 + 1] as f64, b[o1 + 2] as f64];
+                    let pb = [b[o2] as f64, b[o2 + 1] as f64, b[o2 + 2] as f64];
+                    search = search.wrapping_add(1);
+                    let v = cand_on(&pa, &pb, i1, i2, &self.vx, &v_first, &self.grid, &mut seen, search);
+                    if v >= 0 {
+                        hit = Some((e, v as u32));
+                        break;
+                    }
+                }
+                if hit.is_some() {
+                    break;
+                }
+                t += 1;
+            }
+            let Some((e, v)) = hit else { break };
+            let s = self.tris[t];
+            let o = s as usize * 9;
+            let c0 = s as usize * 3;
+            let (a, b, c) = (e, (e + 1) % 3, (e + 2) % 3);
+            let (ia, ib, ic) = (self.cid[c0 + a], self.cid[c0 + b], self.cid[c0 + c]);
+            let vc = |k: usize| [self.buf[o + k * 3], self.buf[o + k * 3 + 1], self.buf[o + k * 3 + 2]];
+            let vx = &self.vx;
+            let vv = [vx[v as usize * 3] as f32, vx[v as usize * 3 + 1] as f32, vx[v as usize * 3 + 2] as f32];
+            let (va, vb, vcc) = (vc(a), vc(b), vc(c));
+            let n1 = (self.buf.len() / 9) as u32;
+            for p in [va, vv, vcc, vv, vb, vcc] {
+                self.buf.extend_from_slice(&p);
+            }
+            self.cid.extend_from_slice(&[ia, v, ic, v, ib, ic]);
+            self.alive[s as usize] = false;
+            self.alive.extend_from_slice(&[true, true]);
+            self.gnext.extend_from_slice(&[u32::MAX, u32::MAX]);
+            self.gkey.extend_from_slice(&[[0; 3], [0; 3]]);
+            self.fresh.extend_from_slice(&[n1, n1 + 1]);
+            for (x, y, d) in [
+                (ia, ib, -1), (ib, ic, -1), (ic, ia, -1),
+                (ia, v, 1), (v, ic, 1), (ic, ia, 1),
+                (v, ib, 1), (ib, ic, 1), (ic, v, 1),
+            ] {
+                let k = self.ek(x, y);
+                let n = self.cnt.get(&k).copied().unwrap_or(0) + d;
+                if n != 0 { self.cnt.insert(k, n); } else { self.cnt.remove(&k); }
+                if n == 1 {
+                    bnd[x as usize] = true;
+                    bnd[y as usize] = true;
+                }
+            }
+            self.tris.splice(t..t + 1, [n1, n1 + 1]);
+            splits += 1;
+            // первые вхождения без прохода по всей сетке: всё после
+            // треугольника t сдвинулось на 3 угла, в его месте — шесть углов
+            // двух новых (ia v ic | v ib ic)
+            let b0 = t as u64 * 3;
+            for f in v_first.iter_mut() {
+                if *f != u64::MAX && *f >= b0 + 3 {
+                    *f += 3;
+                }
+            }
+            let blk = [ia, v, ic, v, ib, ic];
+            for (j, &x) in blk.iter().enumerate() {
+                if blk[..j].contains(&x) {
+                    continue;
+                }
+                // вхождение раньше блока — остаётся; иначе первое в блоке
+                if v_first[x as usize] >= b0 {
+                    v_first[x as usize] = b0 + j as u64;
+                }
+            }
+            if cfg!(debug_assertions) && std::env::var_os("ZC_BOOL_CHECK").is_some() {
+                let mut chk = vec![u64::MAX; nv];
+                refirst(&self.tris, &self.cid, &mut chk);
+                debug_assert!(chk == v_first, "v_first на ходу");
+            }
+        }
+        self.bnd = bnd;
+        self.v_first = v_first;
+        self.seen = seen;
+        self.search = search;
+        splits
+    }
+    fn run(mut self, max_iter: usize) -> Option<Vec<f32>> {
+        let mut changed = false;
+        for _ in 0..max_iter {
+            let len0 = self.tris.len();
+            if self.cleanup() {
+                changed = true;
+            }
+            if self.tjunc() > 0 {
+                changed = true;
+            }
+            if self.tris.len() == len0 {
+                break;
+            }
+        }
+        if !changed {
+            return None;
+        }
+        let mut out = Vec::with_capacity(self.tris.len() * 9);
+        for &s in &self.tris {
+            out.extend_from_slice(&self.buf[s as usize * 9..s as usize * 9 + 9]);
+        }
+        Some(out)
+    }
 }
 
 /// Вершина на ребре AB (не его концы i1, i2): внутри отрезка (1e-3 от
@@ -406,27 +812,65 @@ fn cand_on(
     };
     let mut best: i64 = -1;
     let mut take = |i: u32| {
-        if test(i) && (best < 0 || v_first[i as usize] < v_first[best as usize]) {
+        // v_first = MAX — вершина без треугольников (в цикле чистки)
+        if v_first[i as usize] != u64::MAX && test(i) && (best < 0 || v_first[i as usize] < v_first[best as usize]) {
             best = i as i64;
         }
     };
-    if (x1 - x0 + 1) * (y1 - y0 + 1) * (z1 - z0 + 1) > 4096 {
-        for i in 0..vx.len() / 3 {
-            take(i as u32);
+    let mut cell = |x: i64, y: i64, z: i64| {
+        if let Some(l) = grid.get(&(x, y, z)) {
+            for &i in l {
+                if seen[i as usize] != search {
+                    seen[i as usize] = search;
+                    take(i);
+                }
+            }
         }
-    } else {
+    };
+    if (x1 - x0 + 1) * (y1 - y0 + 1) * (z1 - z0 + 1) <= 64 {
         for x in x0..=x1 {
             for y in y0..=y1 {
                 for z in z0..=z1 {
-                    if let Some(l) = grid.get(&(x, y, z)) {
-                        for &i in l {
-                            if seen[i as usize] != search {
-                                seen[i as usize] = search;
-                                take(i);
-                            }
-                        }
-                    }
+                    cell(x, y, z);
                 }
+            }
+        }
+        return best;
+    }
+    // длинное ребро: не вся коробка (прежде больше 4096 ячеек — перебор всех
+    // вершин), а слои по главной оси, в каждом — коробка своего куска отрезка.
+    // Подходящая вершина не дальше 0.01 от точки отрезка, так что её ячейка в
+    // эти коробки (запас R) попадает; выбор — меньший v_first, от порядка
+    // обхода не зависит
+    let d = [abx.abs(), aby.abs(), abz.abs()];
+    let m = if d[0] >= d[1] && d[0] >= d[2] { 0 } else if d[1] >= d[2] { 1 } else { 2 };
+    let (o1, o2) = ((m + 1) % 3, (m + 2) % 3);
+    let ab = [abx, aby, abz];
+    let lo = (a[m].min(b[m]) - R).floor() as i64;
+    let hi = (a[m].max(b[m]) + R).floor() as i64;
+    for s in lo..=hi {
+        // часть отрезка, где координата m в [s - R, s + 1 + R]
+        let (mut u0, mut u1) = (((s as f64 - R) - a[m]) / ab[m], ((s as f64 + 1.0 + R) - a[m]) / ab[m]);
+        if u0 > u1 {
+            std::mem::swap(&mut u0, &mut u1);
+        }
+        let (u0, u1) = ((u0 - 1e-9).max(0.0), (u1 + 1e-9).min(1.0));
+        if u0 > u1 {
+            continue;
+        }
+        let rng = |k: usize| {
+            let (p, q) = (a[k] + ab[k] * u0, a[k] + ab[k] * u1);
+            ((p.min(q) - R).floor() as i64, (p.max(q) + R).floor() as i64)
+        };
+        let (p0, p1) = rng(o1);
+        let (q0, q1) = rng(o2);
+        for p in p0..=p1 {
+            for q in q0..=q1 {
+                let mut c = [0i64; 3];
+                c[m] = s;
+                c[o1] = p;
+                c[o2] = q;
+                cell(c[0], c[1], c[2]);
             }
         }
     }
@@ -500,19 +944,21 @@ mod ffi {
         }
     }
 
-    // булева boolmesh (manifold_bool.rs), вход как у zc_mesh_boolean; zc_stat:
-    // 0 — готово (длина может быть 0), 1 — вход не годится, считать exact
+    // булева boolmesh (manifold_bool.rs, boolmesh_or_exact), вход как у
+    // zc_mesh_boolean; zc_stat: 0 — готово boolmesh (длина может быть 0),
+    // 2 — boolmesh добавил загибов, готово точным движком, 1 — вход не
+    // годится, считать exact
     #[unsafe(no_mangle)]
     pub extern "C" fn zc_manifold_boolean(op: u32) -> usize {
         let r = SEG.with(|s| {
             let s = s.borrow();
             let na = s[0] as usize;
             let op = match op { 0 => super::Op::Union, 2 => super::Op::Intersect, _ => super::Op::Subtract };
-            super::manifold_boolean(&s[1..1 + na], &s[1 + na..], op)
+            super::boolmesh_or_exact(&s[1..1 + na], &s[1 + na..], op)
         });
         match r {
-            Some(v) => {
-                STAT.with(|c| c.set(0));
+            Some((v, used)) => {
+                STAT.with(|c| c.set(if used == "exact" { 2 } else { 0 }));
                 OUT.with(|o| *o.borrow_mut() = v);
                 OUT.with(|o| o.borrow().len())
             }

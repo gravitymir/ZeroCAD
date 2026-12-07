@@ -12755,21 +12755,37 @@ function loadProjectData(d, name){
 // открывает ссылку и меряет, правит — агент видит правку.
 const SESSION_TAB = Math.random().toString(36).slice(2, 10);
 let sessionSeq = 0, sessionApplying = false, sessionPushT = 0, sessionPending = false;
+// sessionGen — номер своей правки (команда агента, автосохранение);
+// sessionPushing — своя версия уже ушла на сервер, номер ещё не вернулся
+let sessionGen = 0, sessionPushing = 0;
 async function sessionPushNow(){
   clearTimeout(sessionPushT); sessionPushT = 0;
   if(!mesh) return;
   sessionPending = false;
+  sessionPushing++;
   try{
     const d = Object.assign(projectData(), {name: projectName});
     const r = await fetch('/api/session?tab=' + SESSION_TAB, {method: 'POST', body: JSON.stringify(d)});
     if(r.ok) sessionSeq = Math.max(sessionSeq, +(await r.text()) || 0);
   }catch(_){}
+  finally{ sessionPushing--; }
 }
 function sessionPushSoon(){
   if(!HAS_SERVER || sessionApplying || !mesh) return;
+  sessionGen++;
   sessionPending = true;
+  // Посреди команды агента (повтор истории — десятки шагов) полуготовую
+  // модель не выкладываем: её подхватывали другие вкладки, а сверка
+  // (headless_parity, цепочка 46) читала из сеанса 12 покрасок промежуточного
+  // шага вместо итоговых 0 — в скрытой вкладке таймер итоговой выкладки
+  // опаздывал. Выложит zcRun, когда команда кончится (sessionFlushAfterCmd)
+  if(zcCmdDepth || zcReplaying){ clearTimeout(sessionPushT); sessionPushT = 0; return; }
   clearTimeout(sessionPushT);
   sessionPushT = setTimeout(sessionPushNow, 600);
+}
+// команда кончилась (история уже записана): своя правка — в сеанс сразу
+function sessionFlushAfterCmd(){
+  if(!zcCmdDepth && !zcReplaying && sessionPending && !sessionPushT) queueMicrotask(sessionPushNow);
 }
 function sessionBusy(){
   // посреди инструмента или ввода чужую версию не подсовываем — подождём
@@ -12788,21 +12804,48 @@ function sessionApply(d, seq, keepCamera){
   if(keepCamera){ yaw = cam.yaw; pitch = cam.pitch; camDist = cam.camDist; camTarget.copy(cam.target); }
   sessionSeq = seq;
 }
+// Чужую версию берём, только если своей правки, ещё не ушедшей на сервер,
+// нет — и до загрузки, и после: полный проект (FINAL — мегабайты) грузится
+// долго, и за это время вкладка успевала выполнить команду агента. Было:
+// занятость проверялась один раз до загрузки, а своя несохранённая правка не
+// проверялась вовсе — сервер без вкладки грузил FINAL, вкладка тут же строила
+// куб, и через секунду опрос подменял куб на FINAL (100983 мм³ вместо 8000;
+// баг №6: MCP-прогон сразу после стресса, 74058 мм³ «больше целого куба»)
+// Пока грузится, команда чтения (get_state) могла начаться — её дожидаемся,
+// а не бросаем загрузку: иначе при частых чтениях чужая версия доходила за
+// минуту вместо секунд. Опрос не наслаивается: setInterval 1.5 с, а загрузка
+// FINAL — секунды, и раньше их шло по несколько разом.
+// sessionPollAgain — событие пришло посреди опроса; sessionMissed — чужую
+// версию пропустили из-за команды: опрос повторится сразу после неё
+let sessionPolling = false, sessionPollAgain = false, sessionMissed = false;
+function sessionMine(){ return sessionPending || sessionPushing > 0; }
 async function sessionPoll(){
   if(!HAS_SERVER) return;
+  if(sessionPolling){ sessionPollAgain = true; return; }
+  sessionPolling = true; sessionPollAgain = false;
   try{
+    const g = sessionGen;
     const r = await fetch('/api/session?seq=1');
     if(r.status !== 200) return;
     const [seqS, tab] = (await r.text()).split(' ');
     const seq = +seqS || 0;
     if(seq <= sessionSeq) return;
     if(tab === SESSION_TAB){ sessionSeq = seq; return; }
-    if(sessionBusy()) return;
+    if(sessionBusy()){ sessionMissed = true; return; }
+    if(sessionMine()) return;
     const full = await fetch('/api/session');
     if(full.status !== 200) return;
     const fseq = +full.headers.get('X-Session-Seq') || seq;
-    sessionApply(await full.json(), fseq, true);
+    const d = await full.json();
+    for(let i = 0; i < 100 && sessionBusy() && g === sessionGen; i++) await new Promise(res => setTimeout(res, 100));
+    if(sessionBusy()){ sessionMissed = true; return; }
+    if(g !== sessionGen || sessionMine() || fseq <= sessionSeq) return;
+    sessionApply(d, fseq, true);
   }catch(err){ console.warn('session poll', err); }
+  finally{
+    sessionPolling = false;
+    if(sessionPollAgain) sessionPoll();
+  }
 }
 async function sessionRestore(){
   if(!HAS_SERVER) return false;
@@ -20019,6 +20062,7 @@ async function zcReplay(){
     undoStack = savedUndo; pushHistory(before);
     if(!modified){ modified = true; s_mod.textContent = 'yes'; }
     zcHistMark();
+    sessionFlushAfterCmd(); // повтор не из команды агента (правка шага мышью)
   }
 }
 function zcStepIndex(i){
@@ -20060,7 +20104,17 @@ async function zcRun(name, args){
   if(rec && name !== 'new_shape') zcHistSync();
   let res;
   zcCmdDepth++;
-  try{ res = await zcExec(name, a); } finally{ zcCmdDepth--; }
+  if(!ZC_READONLY.includes(name)) sessionGen++;
+  try{ res = await zcExec(name, a); }
+  finally{
+    // правка агента — в автосохранение и общий сеанс, как правка мышью.
+    // paint_face этого не делал вовсе: покраска попадала в сеанс, только
+    // если таймер прошлой команды (0.6 с) срабатывал после неё (заход 65)
+    if(!ZC_READONLY.includes(name) && !zcReplaying) scheduleAutosave();
+    zcCmdDepth--;
+    if(!zcCmdDepth && sessionMissed){ sessionMissed = false; setTimeout(sessionPoll, 0); }
+    sessionFlushAfterCmd();
+  }
   // отмена агента: история возвращается к шагу, на который вернулась модель
   if(name === 'undo' && !zcReplaying) zcHistSync();
   if(rec){
@@ -20170,8 +20224,18 @@ if(HAS_SERVER && window.EventSource){
   const es = new EventSource('/agent/events?tab=' + zcTab);
   es.addEventListener('open', () => {
     fetch('/agent/hello', {method: 'POST', headers: {'Content-Type': 'application/json'},
-      body: JSON.stringify({build: window.ZC_BUILD, tools: zcToolList(), tab: zcTab})}).catch(() => {});
+      body: JSON.stringify({build: window.ZC_BUILD, tools: zcToolList(), tab: zcTab})})
+      .then(() => { if(document.hidden) zcSayVisibility(); }).catch(() => {});
   });
+  // скрытой вкладке (свёрнутое окно, фон) Chrome урезает процессор: зеркало
+  // FINAL шло 370 с вместо 37, и тесты падали по 120 с. Сервер шлёт команды
+  // видимой вкладке, если такая есть; после пересборки ведущей становилась
+  // последняя перезагрузившаяся — часто как раз фоновая
+  function zcSayVisibility(){
+    fetch('/agent/lead', {method: 'POST', headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({tab: zcTab, hidden: document.hidden})}).catch(() => {});
+  }
+  document.addEventListener('visibilitychange', zcSayVisibility);
   // вкладку закрывают — пусть сервер сразу ведёт следующую
   window.addEventListener('pagehide', () => {
     try{ navigator.sendBeacon('/agent/bye', JSON.stringify({tab: zcTab})); }catch(_){}
@@ -20189,6 +20253,9 @@ if(HAS_SERVER && window.EventSource){
     if(sessionPending) await sessionPushNow();
     location.reload();
   });
+  // сеанс получил новую версию (документ сервера или другая вкладка): не
+  // ждём таймера опроса — фоновую вкладку Chrome будит им раз в минуту
+  es.addEventListener('session', ev => { if((+ev.data || 0) > sessionSeq) sessionPoll(); });
   es.addEventListener('command', async ev => {
     let msg;
     try{ msg = JSON.parse(ev.data); }catch(_){ return; }
