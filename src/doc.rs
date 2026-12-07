@@ -4096,7 +4096,7 @@ fn move_edge(d: &mut Doc, a: &Json) -> Result<Json, String> {
         return Err("distance must be a number of mm".into());
     }
     let pos = d.mesh.clone();
-    let mut gs = guides_vec(d);
+    let gs = guides_vec(d);
     let gl: Vec<(V3, V3)> = gs.iter().map(|g| (g.a, g.b)).collect();
     let ex = crate::edges::extract(&pos, &gl, &anchors_vec(d), &hard_vec(d));
     let near = |ch: &crate::edges::Chain, q: V3| {
@@ -4198,36 +4198,70 @@ fn move_edge(d: &mut Doc, a: &Json) -> Result<Json, String> {
     let dvec = [n[0] * v, n[1] * v, n[2] * v];
     d.push_undo(snap);
     let slide = em::slide_info(&pos, n, pts[0], base_end, end == "straight");
-    let disp = |q: V3, w: f64| -> V3 {
-        let Some(sl) = &slide else { return [dvec[0] * w, dvec[1] * w, dvec[2] * w] };
-        let t = 0f64.max(1f64.min(dot(sub(q, sl.a), sl.u) / sl.l));
-        let s = dot(dvec, sl.n);
-        let k = sl.ka + (sl.kb - sl.ka) * t;
-        crate::bevel::adds([sl.n[0] * (s * w), sl.n[1] * (s * w), sl.n[2] * (s * w)], sl.u, s * k * w)
-    };
-    let mut mesh = d.mesh.clone();
-    if let Some(f) = &fold {
-        for &(o, p0, w) in &f.offs {
-            let np = add_v(p0, disp(p0, w));
-            mesh[o] = np[0] as f32;
-            mesh[o + 1] = np[1] as f32;
-            mesh[o + 2] = np[2] as f32;
-        }
-    }
     let mut also = std::collections::HashSet::new();
     for r in &moves {
-        let w_of = |on: bool, k: &(i64, i64, i64)| if on { 1.0 } else { fold_w.get(k).copied().unwrap_or(0.0) };
-        let (wa, wb) = (w_of(r.on_a, &r.ka), w_of(r.on_b, &r.kb));
-        gs[r.gi].a = add_v(r.a0, disp(r.a0, wa));
-        gs[r.gi].b = add_v(r.b0, disp(r.b0, wb));
         also.insert(r.gi);
     }
-    for i in 0..pts.len() {
-        let np = add_v(pts[i], disp(pts[i], 1.0));
-        for &bi in &idx[i] {
-            mesh[bi] = np[0] as f32;
-            mesh[bi + 1] = np[1] as f32;
-            mesh[bi + 2] = np[2] as f32;
+    // сетка и линии после сдвига при заданном скольжении концов (applyEdgeDelta)
+    let displace = |ka: f64, kb: f64| -> (Vec<f32>, Vec<crate::sketch::Guide>) {
+        let disp = |q: V3, w: f64| -> V3 {
+            let Some(sl) = &slide else { return [dvec[0] * w, dvec[1] * w, dvec[2] * w] };
+            let t = 0f64.max(1f64.min(dot(sub(q, sl.a), sl.u) / sl.l));
+            let s = dot(dvec, sl.n);
+            let k = ka + (kb - ka) * t;
+            crate::bevel::adds([sl.n[0] * (s * w), sl.n[1] * (s * w), sl.n[2] * (s * w)], sl.u, s * k * w)
+        };
+        let mut mesh = pos.clone();
+        if let Some(f) = &fold {
+            for &(o, p0, w) in &f.offs {
+                let np = add_v(p0, disp(p0, w));
+                mesh[o] = np[0] as f32;
+                mesh[o + 1] = np[1] as f32;
+                mesh[o + 2] = np[2] as f32;
+            }
+        }
+        let mut gs2 = gs.clone();
+        for r in &moves {
+            let w_of = |on: bool, k: &(i64, i64, i64)| if on { 1.0 } else { fold_w.get(k).copied().unwrap_or(0.0) };
+            let (wa, wb) = (w_of(r.on_a, &r.ka), w_of(r.on_b, &r.kb));
+            gs2[r.gi].a = add_v(r.a0, disp(r.a0, wa));
+            gs2[r.gi].b = add_v(r.b0, disp(r.b0, wb));
+        }
+        for i in 0..pts.len() {
+            let np = add_v(pts[i], disp(pts[i], 1.0));
+            for &bi in &idx[i] {
+                mesh[bi] = np[0] as f32;
+                mesh[bi + 1] = np[1] as f32;
+                mesh[bi + 2] = np[2] as f32;
+            }
+        }
+        (mesh, gs2)
+    };
+    let (ka0, kb0) = slide.as_ref().map(|s| (s.ka, s.kb)).unwrap_or((0.0, 0.0));
+    let (mut mesh, mut gs_new) = displace(ka0, kb0);
+    // Заход 68: скольжение концов (end: "face") уводит конец ребра вдоль линии,
+    // чтобы он остался в плоскости соседней грани. Если сосед — узкая полоска
+    // (фаска шириной 0.72 мм, а сдвиг 1.67 мм), конец уезжает за её дальнее
+    // ребро, и полоска сшивается «бантиком»: два треугольника навстречу, загиб.
+    // Тогда пробуем сбросить скольжение — у одного конца, у другого, у обоих —
+    // и берём вариант с меньшим числом загибов, не открывая дыр и рёбер на трёх
+    // гранях. Конец выходит из плоскости соседа (полоска перестаёт быть
+    // плоской), зато тело цело, и команда работает вместо отказа
+    if ka0 != 0.0 || kb0 != 0.0 {
+        let folds = |m: &[f32]| zc_core::fold_kinds(m).0;
+        let mut bf = folds(&mesh);
+        if bf > folds(&pos) {
+            let (o0, m0) = (zc_core::open_edge_count(&mesh), zc_core::non_manifold_edge_count(&mesh));
+            for (ka, kb) in [(0.0, kb0), (ka0, 0.0), (0.0, 0.0)] {
+                if ka == ka0 && kb == kb0 {
+                    continue;
+                }
+                let (m2, g2) = displace(ka, kb);
+                if folds(&m2) < bf && zc_core::open_edge_count(&m2) <= o0 && zc_core::non_manifold_edge_count(&m2) <= m0 {
+                    bf = folds(&m2);
+                    (mesh, gs_new) = (m2, g2);
+                }
+            }
         }
     }
     let s_n = dot(dvec, n);
@@ -4235,7 +4269,7 @@ fn move_edge(d: &mut Doc, a: &Json) -> Result<Json, String> {
         mesh = pos.clone();
     }
     d.mesh = mesh;
-    set_guides(d, &gs);
+    set_guides(d, &gs_new);
     // finishEdgeMove: внутрь — вырез клина точной булевой, иначе остаётся сгиб
     let s = dot(dvec, n);
     let moved = d.mesh.clone();
@@ -5774,22 +5808,33 @@ mod tests {
     }
 
     #[test]
-    fn an_edge_move_that_would_fold_the_surface_is_refused() {
-        // стресс, зерно 300007: фаска по контуру дна куба, затем сдвиг ребра —
-        // сетка оставалась замкнутой (дыр и рёбер на трёх гранях нет), но с
-        // загибом: плёнка нулевой толщины, слайсер даёт на ней дыру. Команда
-        // при этом отвечала «ок». Лестница лечилок такой загиб не берёт,
-        // значит полный откат и ошибка — как у выдавливания при щелях
+    fn an_edge_move_drops_the_end_slide_when_the_neighbour_is_too_narrow() {
+        // стресс, зерно 300007: фаска по контуру дна куба, затем сдвиг ребра.
+        // Было (заходы 52…67): сетка оставалась замкнутой, но с загибом —
+        // плёнка нулевой толщины, слайсер даёт на ней дыру, — и команда
+        // отказывала с полным откатом. Корень: `end: "face"` ведёт конец ребра
+        // вдоль линии, чтобы он остался в плоскости соседней грани, а сосед
+        // здесь — фасочная полоска шириной 0.72 мм при сдвиге 1.67 мм; конец
+        // уезжал за её дальнее ребро, и полоска сшивалась «бантиком».
+        // Теперь скольжение у этого конца сбрасывается: тело цело, загибов 0,
+        // команда работает. Привес 54.403 мм³ — между «оба конца скользят»
+        // (44.707, тот самый загиб) и «ни один не скользит» (57.305)
         let mut d = Doc::empty(0);
         exec(&mut d, "new_shape", &Json::parse(r#"{"shape":"cube","size":40}"#).unwrap()).unwrap();
         exec(&mut d, "bevel_outline", &Json::parse(r#"{"point":[14.3539,18.8312,0],"normal":[0,0,-1],"size":1.39,"segments":3}"#).unwrap()).unwrap();
         let before = d.mesh.clone();
         let steps = d.undo.len();
-        let e = exec(&mut d, "move_edge", &Json::parse(r#"{"point":[20,0.186,0.695],"distance":1.67,"end":"face"}"#).unwrap()).unwrap_err();
-        assert!(e.contains("would break the body (1 folded edges)"), "{e}");
-        assert_eq!(d.mesh, before, "откат не вернул сетку");
-        assert_eq!(d.undo.len(), steps, "стопка отмены выросла");
+        let r = exec(&mut d, "move_edge", &Json::parse(r#"{"point":[20,0.186,0.695],"distance":1.67,"end":"face"}"#).unwrap()).unwrap();
+        assert_eq!(r.get("folded_edges").and_then(Json::as_f64), Some(0.0));
+        assert_eq!(r.get("open_edges").and_then(Json::as_f64), Some(0.0));
+        assert_eq!(r.get("nonmanifold_edges").and_then(Json::as_f64), Some(0.0));
+        assert_eq!(r.get("triangles").and_then(Json::as_f64), Some(36.0));
+        let dv = r.get("volume_change_mm3").and_then(Json::as_f64).unwrap();
+        assert!((dv - 54.403).abs() < 0.001, "{dv}");
         assert_eq!(zc_core::fold_kinds(&d.mesh).0, 0);
+        assert_eq!(d.undo.len(), steps + 1, "сдвиг ребра — один шаг отмены");
+        exec(&mut d, "undo", &Json::parse("{}").unwrap()).unwrap();
+        assert_eq!(d.mesh, before, "отмена не вернула сетку");
     }
 
     #[test]

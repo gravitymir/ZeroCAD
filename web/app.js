@@ -11607,6 +11607,33 @@ function finishEdgeMove(){
     const s = ed.lastD.dot(ed.normal);
     edgeSlideInfo();
     killEdgeGhost();
+    // Заход 68: скольжение концов (End: Follow face) уводит конец ребра вдоль
+    // линии, чтобы он остался в плоскости соседней грани. Если сосед — узкая
+    // полоска (фаска шириной 0.72 мм, а сдвиг 1.67 мм), конец уезжает за её
+    // дальнее ребро, и полоска сшивается «бантиком»: два треугольника
+    // навстречу, загиб. Тогда пробуем сбросить скольжение — у одного конца,
+    // у другого, у обоих — и берём вариант с меньшим числом загибов, не
+    // открывая дыр и рёбер на трёх гранях. Конец выходит из плоскости соседа
+    // (полоска перестаёт быть плоской), зато тело цело. Бит в бит с move_edge
+    // в doc.rs; порядок вариантов и сравнения те же
+    const sl = ed.slide;
+    if(sl && (sl.kA || sl.kB)){
+      let bf = foldKinds(mesh.geometry.attributes.position.array)[0];
+      if(bf > foldKinds(ed.snap.pos)[0]){
+        const o0 = openEdgeCount(), m0 = nonManifoldEdgeCount(), kA0 = sl.kA, kB0 = sl.kB;
+        let best = [kA0, kB0];
+        for(const [kA, kB] of [[0, kB0], [kA0, 0], [0, 0]]){
+          if(kA === kA0 && kB === kB0) continue;
+          sl.kA = kA; sl.kB = kB;
+          applyEdgeDelta(ed.lastD);
+          const f = foldKinds(mesh.geometry.attributes.position.array)[0];
+          if(f < bf && openEdgeCount() <= o0 && nonManifoldEdgeCount() <= m0){ bf = f; best = [kA, kB]; }
+        }
+        sl.kA = best[0]; sl.kB = best[1];
+        applyEdgeDelta(ed.lastD);   // сетка и линии — от выбранного варианта
+        killEdgeGhost();
+      }
+    }
     const moved = mesh.geometry.attributes.position.array.slice();
     const vSnap = meshVolumeOf(ed.snap.pos), vFold = meshVolumeOf(moved);
     // второй заход — торцы клина на 0.05 мм за плоскостью соседа: если торец

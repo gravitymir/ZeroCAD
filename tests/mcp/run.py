@@ -1615,6 +1615,40 @@ def folds_from_an_edit_are_healed_not_refused():
 
 
 @case
+def an_edge_move_drops_the_end_slide_when_the_neighbour_is_too_narrow():
+    """Заход 68: `end: "face"` ведёт конец ребра вдоль линии, чтобы он остался
+    в плоскости соседней грани. Если сосед — узкая полоска, конец уезжает за
+    её дальнее ребро и полоска сшивается «бантиком»: два треугольника
+    навстречу, плёнка нулевой толщины. Было — отказ с полным откатом.
+
+    Два отказа из стресса, оба `move_edge` с `end: "face"`:
+    * куб 40 на 36 треугольниках (зерно 300007): фаска по контуру дна
+      (1.39 мм, 3 сегмента) даёт полоски шириной 0.72 мм, сдвиг ребра на
+      1.67 мм. Привес 54.403 мм³ — между «оба конца скользят» (44.707, тот
+      самый загиб) и «ни один не скользит» (57.305): сбрасывается скольжение
+      одного конца, второй едет как раньше;
+    * FINAL после двух сквозных вырезов (зерно 200010), 58472 треугольника.
+    Остальные четыре отказа по загибам у `move_edge` — не про скольжение:
+    там `end: "straight"` даёт ровно те же загибы (см. README, заход 68)."""
+    call('new_shape', {'shape': 'cube', 'size': 40})
+    call('bevel_outline', {'point': [14.3539, 18.8312, 0], 'normal': [0, 0, -1], 'size': 1.39, 'segments': 3})
+    d = call('move_edge', {'point': [20, 0.186, 0.695], 'distance': 1.67, 'end': 'face'})
+    closed(d, 'edge moved on the bevelled cube')
+    assert d['folded_edges'] == 0, d
+    assert d['triangles'] == 36, d
+    near(d['volume_change_mm3'], 54.403, 0.001, 'edge move change')
+
+    call('import_3mf', {'path': 'tests/fixtures/bench_final.3mf'})
+    call('cut_through', {'point': [75.6536, 240.431, 55.4726], 'normal': [-0.3964, -0.2813, -0.8739]})
+    call('cut_through', {'point': [42.4253, 234.0, 62.9892], 'normal': [-0.0, 1.0, 0.0]})
+    d = call('move_edge', {'point': [2.0, 66.6805, 10.187], 'distance': 0.42, 'end': 'face'})
+    closed(d, 'edge moved on FINAL')
+    assert d['folded_edges'] == 0, d
+    assert d['triangles'] == 58472, d
+    near(d['volume_change_mm3'], 7.662, 0.001, 'FINAL edge move change')
+
+
+@case
 def the_shelf_survives_a_mirror_and_a_text():
     """Три сбоя BROKEN из стресса (заход 53), все на эталоне FINAL.
 
